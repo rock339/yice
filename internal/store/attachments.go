@@ -1,0 +1,181 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"yice/internal/auth"
+)
+
+const MaxAttachmentBytes = 10 << 20
+
+func (s *Store) AttachmentsDir() string {
+	return filepath.Join(s.Dir, "attachments")
+}
+
+func (s *Store) CreateAttachment(ctx context.Context, ownerID, itemID, fileName, mimeType string, data []byte, width, height *int) (*Attachment, error) {
+	if len(data) == 0 || len(data) > MaxAttachmentBytes {
+		return nil, fmt.Errorf("%w: attachment must be 1 byte..10 MiB", ErrInvalid)
+	}
+	if !strings.HasPrefix(strings.ToLower(mimeType), "image/") {
+		return nil, fmt.Errorf("%w: only image attachments are supported", ErrInvalid)
+	}
+	fileName = strings.TrimSpace(filepath.Base(fileName))
+	if fileName == "" || fileName == "." || fileName == "/" {
+		fileName = "image"
+	}
+	row, err := loadItemRow(ctx, s.DB, ownerID, itemID, false)
+	if err != nil {
+		return nil, err
+	}
+	_ = row
+	sum := sha256Hex(data)
+	storageKey := sum[:2] + "/" + sum
+	path := filepath.Join(s.AttachmentsDir(), filepath.FromSlash(storageKey))
+	if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, err
+		}
+		tmp := path + ".tmp"
+		if err := os.WriteFile(tmp, data, 0o600); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			os.Remove(tmp)
+			return nil, err
+		}
+	}
+	now := Now()
+	a := &Attachment{
+		ID: auth.NewUUIDv7(), OwnerID: ownerID, ItemID: itemID, Kind: "image",
+		FileName: truncTo(fileName, 200), Mime: mimeType, SizeBytes: int64(len(data)),
+		SHA256: sum, StorageKey: storageKey, Width: width, Height: height, CreatedAt: now, Rev: 1,
+	}
+	err = s.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO yice_attachments(id,owner_id,item_id,kind,file_name,mime,size_bytes,sha256,storage_key,width,height,created_at,rev)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)`,
+			a.ID, a.OwnerID, a.ItemID, a.Kind, a.FileName, a.Mime, a.SizeBytes, a.SHA256, a.StorageKey, a.Width, a.Height, a.CreatedAt); err != nil {
+			return err
+		}
+		return logChangeTx(ctx, tx, ownerID, "attachment", a.ID, 1, "upsert")
+	})
+	if err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+func scanAttachment(sc interface{ Scan(dest ...any) error }) (*Attachment, error) {
+	var a Attachment
+	var w, h sql.NullInt64
+	var deleted sql.NullString
+	err := sc.Scan(&a.ID, &a.OwnerID, &a.ItemID, &a.Kind, &a.FileName, &a.Mime, &a.SizeBytes, &a.SHA256, &a.StorageKey, &w, &h, &a.CreatedAt, &deleted, &a.Rev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if w.Valid {
+		v := int(w.Int64)
+		a.Width = &v
+	}
+	if h.Valid {
+		v := int(h.Int64)
+		a.Height = &v
+	}
+	a.DeletedAt = scanNull(deleted)
+	return &a, nil
+}
+
+const attachmentCols = `id,owner_id,item_id,kind,file_name,mime,size_bytes,sha256,storage_key,width,height,created_at,deleted_at,rev`
+
+func (s *Store) GetAttachment(ctx context.Context, ownerID, id string) (*Attachment, error) {
+	return scanAttachment(s.DB.QueryRowContext(ctx, `SELECT `+attachmentCols+` FROM yice_attachments WHERE owner_id=? AND id=? AND deleted_at IS NULL`, ownerID, id))
+}
+
+func (s *Store) ListAttachments(ctx context.Context, ownerID, itemID string) ([]*Attachment, error) {
+	q := `SELECT ` + attachmentCols + ` FROM yice_attachments WHERE owner_id=? AND deleted_at IS NULL`
+	args := []any{ownerID}
+	if itemID != "" {
+		q += ` AND item_id=?`
+		args = append(args, itemID)
+	}
+	q += ` ORDER BY created_at ASC, id ASC`
+	rows, err := s.DB.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*Attachment{}
+	for rows.Next() {
+		a, err := scanAttachment(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// ListAllAttachments returns attachment metadata for export/backup.
+func (s *Store) ListAllAttachments(ctx context.Context, ownerID string, includeDeleted bool) ([]*Attachment, error) {
+	q := `SELECT ` + attachmentCols + ` FROM yice_attachments WHERE owner_id=?`
+	if !includeDeleted {
+		q += ` AND deleted_at IS NULL`
+	}
+	q += ` ORDER BY created_at ASC, id ASC`
+	rows, err := s.DB.QueryContext(ctx, q, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*Attachment{}
+	for rows.Next() {
+		a, err := scanAttachment(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AttachmentPath(a *Attachment) string {
+	return filepath.Join(s.AttachmentsDir(), filepath.FromSlash(a.StorageKey))
+}
+
+func (s *Store) DeleteAttachment(ctx context.Context, ownerID, id string, baseRev int64) (*Attachment, error) {
+	var out *Attachment
+	err := s.Tx(ctx, func(tx *sql.Tx) error {
+		a, err := scanAttachment(tx.QueryRowContext(ctx, `SELECT `+attachmentCols+` FROM yice_attachments WHERE owner_id=? AND id=?`, ownerID, id))
+		if err != nil {
+			return err
+		}
+		if a.DeletedAt != nil {
+			out = a
+			return nil
+		}
+		if baseRev > 0 && a.Rev != baseRev {
+			return ErrVersionConflict
+		}
+		now := Now()
+		newRev := a.Rev + 1
+		if _, err := tx.ExecContext(ctx, `UPDATE yice_attachments SET deleted_at=?, rev=? WHERE owner_id=? AND id=?`, now, newRev, ownerID, id); err != nil {
+			return err
+		}
+		if err := logChangeTx(ctx, tx, ownerID, "attachment", id, newRev, "delete"); err != nil {
+			return err
+		}
+		a.DeletedAt = &now
+		a.Rev = newRev
+		out = a
+		return nil
+	})
+	return out, err
+}

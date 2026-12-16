@@ -1,0 +1,396 @@
+package store
+
+import (
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+	_ "time/tzdata"
+
+	_ "modernc.org/sqlite"
+)
+
+var (
+	ErrNotFound      = errors.New("not found")
+	ErrConflict      = errors.New("conflict")
+	ErrForbidden     = errors.New("forbidden")
+	ErrInvalid       = errors.New("invalid input")
+	ErrUnauthorized  = errors.New("unauthorized")
+	ErrSetupRequired = errors.New("setup required")
+)
+
+// Store wraps the SQLite database used by yice.
+type Store struct {
+	DB   *sql.DB
+	Path string
+	Dir  string
+	Key  []byte // 32-byte master key for encrypting channel secrets; never stored in DB/backup
+	FTS5 bool
+}
+
+// Open opens (and migrates) the SQLite database at path.
+func Open(path string) (*Store, error) {
+	if path != ":memory:" {
+		if dir := filepath.Dir(path); dir != "." && dir != "" {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return nil, fmt.Errorf("create data dir: %w", err)
+			}
+		}
+	}
+	dsn := path
+	if path == ":memory:" {
+		dsn = "file:yice-mem?mode=memory&cache=shared"
+	}
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	dsn += sep + "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
+
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	dir := "."
+	if path != ":memory:" {
+		dir = filepath.Dir(path)
+	}
+	s := &Store{DB: db, Path: path, Dir: dir}
+	if err := s.migrate(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if path != ":memory:" {
+		_ = os.Chmod(path, 0o600)
+	}
+	if err := s.loadOrCreateMasterKey(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error { return s.DB.Close() }
+
+func (s *Store) migrate() error {
+	if _, err := s.DB.Exec(schemaSQL); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	// Best-effort FTS5 trigram index; fall back to LIKE when unavailable.
+	if _, err := s.DB.Exec(`CREATE VIRTUAL TABLE IF NOT EXISTS yice_items_fts USING fts5(title, body_md, tokenize='trigram')`); err == nil {
+		s.FTS5 = true
+		_, _ = s.DB.Exec(`CREATE TRIGGER IF NOT EXISTS yice_items_fts_ai AFTER INSERT ON yice_items BEGIN
+			INSERT INTO yice_items_fts(rowid,title,body_md) VALUES(new.rowid,new.title,new.body_md); END`)
+		_, _ = s.DB.Exec(`CREATE TRIGGER IF NOT EXISTS yice_items_fts_au AFTER UPDATE ON yice_items BEGIN
+			DELETE FROM yice_items_fts WHERE rowid=old.rowid;
+			INSERT INTO yice_items_fts(rowid,title,body_md) VALUES(new.rowid,new.title,new.body_md); END`)
+		_, _ = s.DB.Exec(`CREATE TRIGGER IF NOT EXISTS yice_items_fts_ad AFTER DELETE ON yice_items BEGIN
+			DELETE FROM yice_items_fts WHERE rowid=old.rowid; END`)
+		_, _ = s.DB.Exec(`INSERT INTO yice_items_fts(rowid,title,body_md)
+			SELECT rowid,title,body_md FROM yice_items WHERE rowid NOT IN (SELECT rowid FROM yice_items_fts)`)
+	}
+	if _, err := s.DB.Exec(`INSERT OR IGNORE INTO yice_instance(id, projection_epoch) VALUES(1, 0)`); err != nil {
+		return err
+	}
+	if _, err := s.DB.Exec(`INSERT OR IGNORE INTO yice_smtp_settings(id, updated_at) VALUES(1, ?)`, Now()); err != nil {
+		return err
+	}
+	_, err := s.DB.Exec(`INSERT OR IGNORE INTO yice_schema_migrations(version, applied_at) VALUES(1, ?)`, Now())
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+// loadOrCreateMasterKey reads YICE_SECRET_KEY (base64/hex/passphrase) or uses
+// <data-dir>/secret.key (0600). The key never enters the database or backup.
+func (s *Store) loadOrCreateMasterKey() error {
+	if env := strings.TrimSpace(os.Getenv("YICE_SECRET_KEY")); env != "" {
+		key, err := parseMasterKey(env)
+		if err != nil {
+			return fmt.Errorf("YICE_SECRET_KEY: %w", err)
+		}
+		s.Key = key
+		return nil
+	}
+	if s.Path == ":memory:" {
+		s.Key = randomKey()
+		return nil
+	}
+	keyPath := filepath.Join(s.Dir, "secret.key")
+	if b, err := os.ReadFile(keyPath); err == nil {
+		key, err := parseMasterKey(strings.TrimSpace(string(b)))
+		if err != nil {
+			return fmt.Errorf("secret.key: %w", err)
+		}
+		s.Key = key
+		return nil
+	}
+	key := randomKey()
+	encoded := base64.RawStdEncoding.EncodeToString(key)
+	if err := os.WriteFile(keyPath, []byte(encoded+"\n"), 0o600); err != nil {
+		return fmt.Errorf("write secret.key: %w", err)
+	}
+	s.Key = key
+	return nil
+}
+
+func randomKey() []byte {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		panic("crypto/rand unavailable: " + err.Error())
+	}
+	return b
+}
+
+func parseMasterKey(raw string) ([]byte, error) {
+	if b, err := base64.StdEncoding.DecodeString(raw); err == nil && len(b) == 32 {
+		return b, nil
+	}
+	if b, err := base64.RawStdEncoding.DecodeString(raw); err == nil && len(b) == 32 {
+		return b, nil
+	}
+	if b, err := hex.DecodeString(raw); err == nil && len(b) == 32 {
+		return b, nil
+	}
+	// Derive a 32-byte key from an arbitrary passphrase with SHA-256.
+	return sha256Bytes([]byte(raw)), nil
+}
+
+func (s *Store) EncryptSecret(plain string) (string, error) {
+	if plain == "" {
+		return "", nil
+	}
+	block, err := aes.NewCipher(s.Key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	ct := gcm.Seal(nonce, nonce, []byte(plain), nil)
+	return "enc:v1:" + base64.RawStdEncoding.EncodeToString(ct), nil
+}
+
+func (s *Store) DecryptSecret(encoded string) (string, error) {
+	if encoded == "" {
+		return "", nil
+	}
+	if !strings.HasPrefix(encoded, "enc:v1:") {
+		return "", errors.New("unsupported secret encoding")
+	}
+	raw, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(encoded, "enc:v1:"))
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(s.Key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	if len(raw) < gcm.NonceSize() {
+		return "", errors.New("corrupt secret")
+	}
+	nonce, ct := raw[:gcm.NonceSize()], raw[gcm.NonceSize():]
+	plain, err := gcm.Open(nil, nonce, ct, nil)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
+}
+
+// Now returns the canonical lifecycle timestamp (UTC RFC3339 seconds).
+func Now() string { return time.Now().UTC().Format(time.RFC3339) }
+
+// NowMs returns current UTC time in milliseconds.
+func NowMs() int64 { return time.Now().UTC().UnixMilli() }
+
+// Tx runs fn inside a transaction, rolling back on error or panic.
+func (s *Store) Tx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			_ = tx.Rollback()
+			panic(p)
+		}
+	}()
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+func normalizeTimestamp(s string) (string, error) {
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid timestamp %q", ErrInvalid, s)
+	}
+	return t.UTC().Format(time.RFC3339), nil
+}
+
+func parseTimestamp(s string) (time.Time, error) {
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%w: invalid timestamp %q", ErrInvalid, s)
+	}
+	return t.UTC(), nil
+}
+
+func parseMillis(s string) (int64, error) {
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return 0, fmt.Errorf("%w: invalid instant %q", ErrInvalid, s)
+	}
+	return t.UTC().UnixMilli(), nil
+}
+
+func formatMillis(ms int64) string {
+	return time.UnixMilli(ms).UTC().Format(time.RFC3339)
+}
+
+func parseMillisPtr(s *string) (*int64, error) {
+	if s == nil || *s == "" {
+		return nil, nil
+	}
+	ms, err := parseMillis(*s)
+	if err != nil {
+		return nil, err
+	}
+	return &ms, nil
+}
+
+func formatMillisPtr(ms *int64) *string {
+	if ms == nil {
+		return nil
+	}
+	s := formatMillis(*ms)
+	return &s
+}
+
+func validateDate(s string) error {
+	if _, err := time.Parse("2006-01-02", s); err != nil {
+		return fmt.Errorf("%w: invalid date %q (want YYYY-MM-DD)", ErrInvalid, s)
+	}
+	return nil
+}
+
+func loadLocation(tz string) *time.Location {
+	if tz == "" {
+		return time.UTC
+	}
+	if loc, err := time.LoadLocation(tz); err == nil {
+		return loc
+	}
+	return time.UTC
+}
+
+func validateTZ(tz string) error {
+	if tz == "" {
+		return fmt.Errorf("%w: timezone is required", ErrInvalid)
+	}
+	if _, err := time.LoadLocation(tz); err != nil {
+		return fmt.Errorf("%w: invalid timezone %q", ErrInvalid, tz)
+	}
+	return nil
+}
+
+// dateAtLocalMidnight converts a local date in tz to UTC milliseconds.
+func dateAtLocalMidnight(date, tz string) (int64, error) {
+	if err := validateDate(date); err != nil {
+		return 0, err
+	}
+	loc := loadLocation(tz)
+	t, err := time.ParseInLocation("2006-01-02", date, loc)
+	if err != nil {
+		return 0, err
+	}
+	return t.UTC().UnixMilli(), nil
+}
+
+func addDaysDate(date string, days int) string {
+	t, _ := time.Parse("2006-01-02", date)
+	return t.AddDate(0, 0, days).Format("2006-01-02")
+}
+
+func addMonthsDate(date string, months int, policy string) (string, bool) {
+	t, _ := time.Parse("2006-01-02", date)
+	y, m, d := t.Date()
+	target := time.Date(y, m+time.Month(months), 1, 0, 0, 0, 0, time.UTC)
+	last := target.AddDate(0, 1, -1)
+	// target now holds the first day of the target month
+	first := time.Date(y, m+time.Month(months), 1, 0, 0, 0, 0, time.UTC)
+	if d > last.Day() {
+		if policy == "skip" {
+			return "", false
+		}
+		d = last.Day()
+	}
+	return time.Date(first.Year(), first.Month(), d, 0, 0, 0, 0, time.UTC).Format("2006-01-02"), true
+}
+
+func addYearsDate(date string, years int, policy string) (string, bool) {
+	t, _ := time.Parse("2006-01-02", date)
+	y, m, d := t.Date()
+	ty := y + years
+	last := time.Date(ty, m+1, 0, 0, 0, 0, 0, time.UTC) // day 0 of next month = last day of month m
+	if d > last.Day() {
+		if policy == "skip" {
+			return "", false
+		}
+		d = last.Day()
+	}
+	return time.Date(ty, m, d, 0, 0, 0, 0, time.UTC).Format("2006-01-02"), true
+}
+
+func sha256Bytes(b []byte) []byte {
+	return sha256Sum(b)
+}
+
+// ExportAllItems returns every non-deleted item for an owner with typed payloads.
+func (s *Store) ExportAllItems(ctx context.Context, ownerID string, includeDeleted bool) ([]any, error) {
+	q := `SELECT ` + itemCols + ` FROM yice_items WHERE owner_id=?`
+	if !includeDeleted {
+		q += ` AND deleted_at IS NULL`
+	}
+	q += ` ORDER BY created_at ASC, id ASC`
+	rows, err := s.DB.QueryContext(ctx, q, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	items, err := collectItemRows(rows)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]any, 0, len(items))
+	for _, r := range items {
+		data, _, _, err := loadEntityForSync(ctx, s.DB, ownerID, KindItem, r.ID)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, data)
+	}
+	return out, nil
+}
