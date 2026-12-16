@@ -1,0 +1,120 @@
+package api
+
+import (
+	"errors"
+	"net/http"
+	"os"
+	"strconv"
+	"time"
+
+	"yice/internal/store"
+)
+
+func (s *Server) handleListAttachments(w http.ResponseWriter, r *http.Request) {
+	info := authFrom(r)
+	items, err := s.Store.ListAttachments(r.Context(), info.User.ID, r.URL.Query().Get("item_id"))
+	if err != nil {
+		writeStoreErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"attachments": items})
+}
+
+func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) {
+	info := authFrom(r)
+	r.Body = http.MaxBytesReader(w, r.Body, store.MaxAttachmentBytes+1<<20)
+	if err := r.ParseMultipartForm(store.MaxAttachmentBytes + 1<<20); err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "multipart/form-data with item_id and file is required", nil)
+		return
+	}
+	itemID := r.FormValue("item_id")
+	file, hdr, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "file field is required", nil)
+		return
+	}
+	defer file.Close()
+	buf := make([]byte, store.MaxAttachmentBytes+1)
+	n, _ := file.Read(buf)
+	if n > store.MaxAttachmentBytes {
+		writeError(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "attachment exceeds 10 MiB", nil)
+		return
+	}
+	buf = buf[:n]
+	var width, height *int
+	if v := r.FormValue("width"); v != "" {
+		if x, err := strconv.Atoi(v); err == nil && x > 0 {
+			width = &x
+		}
+	}
+	if v := r.FormValue("height"); v != "" {
+		if x, err := strconv.Atoi(v); err == nil && x > 0 {
+			height = &x
+		}
+	}
+	mime := hdr.Header.Get("Content-Type")
+	if mime == "" || mime == "application/octet-stream" {
+		mime = http.DetectContentType(buf)
+	}
+	out, err := s.Store.CreateAttachment(r.Context(), info.User.ID, itemID, hdr.Filename, mime, buf, width, height)
+	if err != nil {
+		writeStoreErr(w, r, err)
+		return
+	}
+	s.audit(r, info, "attachment.created", "attachment", out.ID, "success", "", out.FileName)
+	writeJSON(w, http.StatusCreated, out)
+}
+
+func (s *Server) handleGetAttachment(w http.ResponseWriter, r *http.Request) {
+	info := authFrom(r)
+	out, err := s.Store.GetAttachment(r.Context(), info.User.ID, r.PathValue("id"))
+	if err != nil {
+		writeStoreErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleAttachmentFile(w http.ResponseWriter, r *http.Request) {
+	info := authFrom(r)
+	a, err := s.Store.GetAttachment(r.Context(), info.User.ID, r.PathValue("id"))
+	if err != nil {
+		writeStoreErr(w, r, err)
+		return
+	}
+	path := s.Store.AttachmentPath(a)
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeError(w, r, http.StatusNotFound, "not_found", "attachment file missing", nil)
+			return
+		}
+		writeStoreErr(w, r, err)
+		return
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", a.Mime)
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	http.ServeContent(w, r, a.FileName, time.Now(), f)
+}
+
+func (s *Server) handleDeleteAttachment(w http.ResponseWriter, r *http.Request) {
+	info := authFrom(r)
+	id := r.PathValue("id")
+	rev := int64(0)
+	if r.Header.Get("If-Match") != "" {
+		var err error
+		rev, err = parseIfMatchRev(r)
+		if err != nil {
+			handleDecodeError(w, r, err)
+			return
+		}
+	}
+	out, err := s.Store.DeleteAttachment(r.Context(), info.User.ID, id, rev)
+	if err != nil {
+		writeStoreErr(w, r, err)
+		return
+	}
+	s.audit(r, info, "attachment.deleted", "attachment", id, "success", "", "")
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "item": out})
+}
