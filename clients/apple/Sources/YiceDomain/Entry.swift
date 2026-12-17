@@ -1,5 +1,30 @@
 import Foundation
 
+/// RFC 9562 UUIDv7 生成器：48 位 Unix 毫秒时间戳 + 随机位，小写带连字符。
+/// 服务端实体 ID 只接受 UUIDv7，本地新建必须使用这里而不是 `UUID()`（v4）。
+public enum YiceUUID {
+    public static func v7() -> String {
+        let nowMs = UInt64((Date().timeIntervalSince1970 * 1000).rounded(.down))
+        var bytes = [UInt8](repeating: 0, count: 16)
+        for i in 0..<6 {
+            bytes[i] = UInt8((nowMs >> UInt64(8 * (5 - i))) & 0xFF)
+        }
+        var rng = SystemRandomNumberGenerator()
+        for i in 6..<16 {
+            bytes[i] = UInt8.random(in: 0...255, using: &rng)
+        }
+        bytes[6] = (bytes[6] & 0x0F) | 0x70 // version 7
+        bytes[8] = (bytes[8] & 0x3F) | 0x80 // variant 10
+        let hex = bytes.map { String(format: "%02x", Int($0)) }.joined()
+        let a = hex.prefix(8)
+        let b = hex.dropFirst(8).prefix(4)
+        let c = hex.dropFirst(12).prefix(4)
+        let d = hex.dropFirst(16).prefix(4)
+        let e = hex.dropFirst(20)
+        return "\(a)-\(b)-\(c)-\(d)-\(e)"
+    }
+}
+
 /// 统一投影条目。所有来源（待办 / 备忘 / 日程 / 账目 / 订阅）都先归一化成它，
 /// 再由 Projection 层生成时间轴、日历、今日与账本视图。
 public struct Entry: Identifiable, Codable, Hashable, Sendable {
@@ -75,9 +100,9 @@ public struct Entry: Identifiable, Codable, Hashable, Sendable {
         EntryID(service: service, rawValue: rawID).stringValue
     }
 
-    /// 新建本地条目时的默认 ID 前缀。
+    /// 新建本地条目时的默认 ID 前缀（原始部分为 UUIDv7，服务端只接受 UUIDv7）。
     public static func newLocalID(service: SourceService = .yice) -> String {
-        makeID(service: service, rawID: UUID().uuidString.lowercased())
+        makeID(service: service, rawID: YiceUUID.v7())
     }
 
     public var layer: CalendarLayer { CalendarLayer(kind: kind) }
@@ -459,7 +484,7 @@ public struct YiceTag: Identifiable, Codable, Hashable, Sendable {
     public var name: String
     public var colorHex: String
 
-    public init(id: String = UUID().uuidString.lowercased(), name: String, colorHex: String = "#1688f8") {
+    public init(id: String = YiceUUID.v7(), name: String, colorHex: String = "#1688f8") {
         self.id = id
         self.name = name
         self.colorHex = colorHex

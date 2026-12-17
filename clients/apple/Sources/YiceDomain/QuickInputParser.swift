@@ -79,13 +79,14 @@ public struct ParsedQuickInput: Equatable, Sendable {
         now: Date = Date(),
         calendar: Calendar = YiceCalendar.calendar
     ) -> Entry {
-        let id = Entry.newLocalID(service: source)
+        let rawID = YiceUUID.v7()
+        let id = Entry.makeID(service: source, rawID: rawID)
         let titleText = title.isEmpty ? "新\(kind.displayName)" : title
         let base = Entry(
             id: id,
             kind: kind,
             source: source,
-            sourceID: id,
+            sourceID: rawID,
             title: titleText,
             snippet: summary,
             timelineDate: date,

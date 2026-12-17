@@ -80,21 +80,25 @@ enum SyncItemMapper {
             let freq = recurrenceFrequency(for: payload.cycle)
             let effective = DayKey(date: entry.timelineDate ?? entry.createdAt, calendar: calendar).isoString
             let billingDay = calendar.component(.day, from: payload.nextDueDate ?? entry.createdAt)
-            let term = SyncSubscriptionTermData(
-                id: rawID + "-term-1",
-                subscriptionID: rawID,
-                effectiveFrom: effective,
-                amountMinor: payload.amountMinor,
-                currency: payload.currencyCode,
-                freq: freq,
-                interval: max(1, payload.cycleInterval),
-                billingDay: billingDay,
-                monthEndPolicy: "clamp",
-                tz: tz
-            )
-            item.status = payload.status.rawValue
+            item.status = serverSubscriptionStatus(payload.status)
+            item.startDate = effective
             item.tz = tz
-            item.terms = [term]
+            // 服务端只允许创建时携带 terms；更新接口拒绝 terms（条款只能版本化新增）。
+            if entry.rev == 0 {
+                let term = SyncSubscriptionTermData(
+                    id: YiceUUID.v7(),
+                    subscriptionID: rawID,
+                    effectiveFrom: effective,
+                    amountMinor: payload.amountMinor,
+                    currency: payload.currencyCode,
+                    freq: freq,
+                    interval: max(1, payload.cycleInterval),
+                    billingDay: billingDay,
+                    monthEndPolicy: "clamp",
+                    tz: tz
+                )
+                item.terms = [term]
+            }
             return item
         }
     }
@@ -236,6 +240,14 @@ enum SyncItemMapper {
     }
 
     // MARK: - 辅助
+
+    static func serverSubscriptionStatus(_ status: SubscriptionStatus) -> String {
+        switch status {
+        case .active: return "active"
+        case .paused: return "paused"
+        case .cancelled, .archived: return "ended"
+        }
+    }
 
     static func itemType(for entry: Entry) -> YiceItemType {
         switch entry.payload {

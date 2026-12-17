@@ -867,6 +867,88 @@ final class SyncTests: XCTestCase {
         XCTAssertNotNil(YiceTimestamp(string: nowString))
         XCTAssertEqual(parseBody["tz"] as? String, "Asia/Shanghai")
     }
+
+    func testLocalIDUsesUUIDv7AndCreateMutationAccepted() async throws {
+        let uuidV7Pattern = "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        let generated = YiceUUID.v7()
+        XCTAssertNotNil(generated.range(of: uuidV7Pattern, options: .regularExpression))
+
+        let composite = Entry.newLocalID(service: .yice)
+        let rawID = try XCTUnwrap(EntryID(string: composite)?.rawValue)
+        XCTAssertNotNil(rawID.range(of: uuidV7Pattern, options: .regularExpression))
+
+        let store = LocalStore(fileURL: tempStoreURL())
+        let entry = Entry(id: composite, kind: .todo, source: .yice, sourceID: rawID, title: "新建待办")
+        let created = try await store.create(entry)
+        XCTAssertEqual(created.sourceID, rawID)
+
+        let pending = await store.pendingOutbox()
+        let results = pending.map { ["op_id": $0.opID, "status": "applied", "rev": 1] as [String: Any] }
+        let bootstrap: [String: Any] = ["cursor": 0, "projection_epoch": 0, "entities": []]
+        let push: [String: Any] = ["projection_epoch": 1, "results": results]
+        let pull: [String: Any] = ["cursor": 0, "next_cursor": 0, "has_more": false, "projection_epoch": 1, "changes": []]
+        let transport = MockTransport([stub(json: bootstrap), stub(json: push), stub(json: pull)])
+        let engine = SyncEngine(store: store, config: config(), transport: transport)
+        _ = try await engine.syncNow()
+
+        let requests = await transport.capturedRequests()
+        let pushRequest = try XCTUnwrap(requests.first { $0.url?.path == "/api/v1/sync/push" })
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: pushRequest.httpBody ?? Data()) as? [String: Any])
+        let mutations = try XCTUnwrap(body["mutations"] as? [[String: Any]])
+        XCTAssertEqual(mutations.count, 1)
+        let mutationID = try XCTUnwrap(mutations[0]["id"] as? String)
+        XCTAssertEqual(mutationID, rawID)
+        XCTAssertNotNil(mutationID.range(of: uuidV7Pattern, options: .regularExpression))
+        XCTAssertEqual(mutations[0]["base_rev"] as? Int, 0)
+        let data = try XCTUnwrap(mutations[0]["data"] as? [String: Any])
+        XCTAssertEqual(data["id"] as? String, rawID)
+    }
+
+    func testSubscriptionUpdateOmitsTermsAndMapsStatus() async throws {
+        let store = LocalStore(fileURL: tempStoreURL())
+        let day = Date(timeIntervalSince1970: 1_797_465_600)
+        let rawID = YiceUUID.v7()
+        let id = Entry.makeID(service: .yice, rawID: rawID)
+        let base = Entry(
+            id: id, kind: .subscription, source: .yice, sourceID: rawID,
+            title: "云会员", timelineDate: day, isAllDay: true,
+            payload: .subscription(SubscriptionPayload(
+                amountMinor: 2_800, currencyCode: "CNY", cycle: .month, cycleInterval: 1,
+                status: .active, remoteVersion: 1
+            )),
+            syncState: .synced,
+            rev: 1
+        )
+        _ = try await store.upsert(base, fromRemote: true)
+        var updated = base
+        if case .subscription(var payload) = updated.payload {
+            payload.status = .cancelled
+            payload.amountMinor = 3_000
+            updated.payload = .subscription(payload)
+        }
+        _ = try await store.upsert(updated)
+
+        let pending = await store.pendingOutbox()
+        let results = pending.map { ["op_id": $0.opID, "status": "applied", "rev": 2] as [String: Any] }
+        let bootstrap: [String: Any] = ["cursor": 0, "projection_epoch": 0, "entities": []]
+        let push: [String: Any] = ["projection_epoch": 1, "results": results]
+        let pull: [String: Any] = ["cursor": 0, "next_cursor": 0, "has_more": false, "projection_epoch": 1, "changes": []]
+        let transport = MockTransport([stub(json: bootstrap), stub(json: push), stub(json: pull)])
+        let engine = SyncEngine(store: store, config: config(), transport: transport)
+        _ = try await engine.syncNow()
+
+        let requests = await transport.capturedRequests()
+        let pushRequest = try XCTUnwrap(requests.first { $0.url?.path == "/api/v1/sync/push" })
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: pushRequest.httpBody ?? Data()) as? [String: Any])
+        let mutations = try XCTUnwrap(body["mutations"] as? [[String: Any]])
+        XCTAssertEqual(mutations.count, 1)
+        XCTAssertEqual(mutations[0]["base_rev"] as? Int, 1)
+        let data = try XCTUnwrap(mutations[0]["data"] as? [String: Any])
+        XCTAssertEqual(data["type"] as? String, "subscription")
+        XCTAssertEqual(data["status"] as? String, "ended")
+        XCTAssertEqual(data["start_date"] as? String, DayKey(date: day).isoString)
+        XCTAssertNil(data["terms"])
+    }
 }
 
 /// 可编程 HTTP 桩：记录请求并按顺序返回预设响应。

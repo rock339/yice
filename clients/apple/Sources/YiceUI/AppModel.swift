@@ -247,17 +247,18 @@ public final class AppModel: ObservableObject {
     public func makeDraftEntry(kind: EntryKind) -> Entry {
         let now = Date()
         let today = DayKey(date: now, calendar: calendar).date(calendar: calendar)
-        let id = Entry.newLocalID(service: source(for: kind))
         let source = source(for: kind)
+        let rawID = YiceUUID.v7()
+        let id = Entry.makeID(service: source, rawID: rawID)
         switch kind {
         case .todo:
             return Entry(
-                id: id, kind: .todo, source: source, sourceID: id,
+                id: id, kind: .todo, source: source, sourceID: rawID,
                 title: "", payload: .todo(TodoPayload()), syncState: .local
             )
         case .memo:
             return Entry(
-                id: id, kind: .memo, source: source, sourceID: id,
+                id: id, kind: .memo, source: source, sourceID: rawID,
                 title: "", timelineDate: today, isAllDay: true,
                 payload: .memo(MemoPayload(body: "")), syncState: .local
             )
@@ -265,7 +266,7 @@ public final class AppModel: ObservableObject {
             let start = calendar.date(bySettingHour: 9, minute: 0, second: 0, of: today) ?? now
             let end = calendar.date(byAdding: .hour, value: 1, to: start) ?? now
             return Entry(
-                id: id, kind: .event, source: source, sourceID: id,
+                id: id, kind: .event, source: source, sourceID: rawID,
                 title: "", timelineDate: start, endDate: end,
                 payload: .event(EventPayload(start: start, end: end)), syncState: .local
             )
@@ -282,7 +283,7 @@ public final class AppModel: ObservableObject {
                 currency = p.currencyCode
             }
             return Entry(
-                id: id, kind: .ledger, source: source, sourceID: id,
+                id: id, kind: .ledger, source: source, sourceID: rawID,
                 title: "", timelineDate: today, isAllDay: true,
                 payload: .ledger(LedgerPayload(
                     kind: .expense, amountMinor: 0, currencyCode: currency,
@@ -292,7 +293,7 @@ public final class AppModel: ObservableObject {
             )
         case .subscription:
             return Entry(
-                id: id, kind: .subscription, source: source, sourceID: id,
+                id: id, kind: .subscription, source: source, sourceID: rawID,
                 title: "", timelineDate: today, isAllDay: true,
                 payload: .subscription(SubscriptionPayload(
                     amountMinor: 0, currencyCode: "CNY", cycle: .month, nextDueDate: today

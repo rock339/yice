@@ -56,6 +56,10 @@ const (
 	AnchorDerived  = "derived"
 
 	OccurrenceStateNormal = "normal"
+
+	// MaxAmountMinor bounds monetary amounts so summary aggregation cannot
+	// overflow int64 (10^15 minor units).
+	MaxAmountMinor int64 = 1_000_000_000_000_000
 )
 
 // BydayList marshals as a JSON array but accepts either an array or comma string.

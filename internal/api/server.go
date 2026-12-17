@@ -61,7 +61,15 @@ type ctxKey string
 const (
 	ctxRequestID ctxKey = "request_id"
 	ctxAuth      ctxKey = "auth"
+	ctxLogger    ctxKey = "logger"
 )
+
+func loggerForRequest(r *http.Request) *log.Logger {
+	if v, ok := r.Context().Value(ctxLogger).(*log.Logger); ok && v != nil {
+		return v
+	}
+	return log.Default()
+}
 
 type AuthInfo struct {
 	User      *store.User
@@ -158,6 +166,13 @@ func writeStoreErr(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, store.ErrForbidden):
 		writeError(w, r, http.StatusForbidden, "forbidden", "forbidden", nil)
 	default:
+		reqID := requestIDFrom(r)
+		if store.IsBusyError(err) {
+			loggerForRequest(r).Printf("request_id=%s method=%s path=%s database busy: %v", reqID, r.Method, r.URL.Path, err)
+			writeError(w, r, http.StatusServiceUnavailable, "database_busy", "database is temporarily busy; please retry", map[string]any{"retryable": true})
+			return
+		}
+		loggerForRequest(r).Printf("request_id=%s method=%s path=%s internal error: %v", reqID, r.Method, r.URL.Path, err)
 		writeError(w, r, http.StatusInternalServerError, "internal_error", "internal server error", nil)
 	}
 }
@@ -364,6 +379,7 @@ func (s *Server) globalMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqID := auth.NewUUIDv7()
 		ctx := context.WithValue(r.Context(), ctxRequestID, reqID)
+		ctx = context.WithValue(ctx, ctxLogger, s.Logger)
 		r = r.WithContext(ctx)
 		w.Header().Set("X-Request-ID", reqID)
 		w.Header().Set("X-Content-Type-Options", "nosniff")

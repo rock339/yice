@@ -1104,6 +1104,9 @@ func validateLedger(in *LedgerEntry) error {
 	if in.AmountMinor < 0 {
 		return fmt.Errorf("%w: amount_minor must be >= 0", ErrInvalid)
 	}
+	if in.AmountMinor > MaxAmountMinor {
+		return fmt.Errorf("%w: amount_minor too large (max %d)", ErrInvalid, MaxAmountMinor)
+	}
 	in.Currency = strings.ToUpper(strings.TrimSpace(in.Currency))
 	if in.Currency == "" {
 		in.Currency = "CNY"
@@ -1380,6 +1383,9 @@ func validateTerm(t *SubscriptionTerm) error {
 	}
 	if t.AmountMinor < 0 {
 		return fmt.Errorf("%w: amount_minor must be >= 0", ErrInvalid)
+	}
+	if t.AmountMinor > MaxAmountMinor {
+		return fmt.Errorf("%w: amount_minor too large (max %d)", ErrInvalid, MaxAmountMinor)
 	}
 	t.Currency = strings.ToUpper(strings.TrimSpace(t.Currency))
 	if t.Currency == "" {
@@ -1939,8 +1945,17 @@ func (s *Store) RestoreItem(ctx context.Context, ownerID, id string) (*ItemCommo
 		}
 		now := Now()
 		newRev := row.Rev + 1
+		var subID *string
 		if row.Type == TypeLedgerEntry {
+			existing, err := loadLedger(ctx, tx, row)
+			if err != nil {
+				return err
+			}
+			subID = existing.SubscriptionID
 			if _, err := tx.ExecContext(ctx, `UPDATE yice_ledger_entries SET voided_at=NULL WHERE item_id=?`, id); err != nil {
+				if isUniqueConstraintErr(err) {
+					return fmt.Errorf("%w: another active settlement exists for this subscription period", ErrOccurrenceSettled)
+				}
 				return err
 			}
 		}
@@ -1952,6 +1967,11 @@ func (s *Store) RestoreItem(ctx context.Context, ownerID, id string) (*ItemCommo
 		}
 		if err := refreshItemProjectionTx(ctx, tx, ownerID, id); err != nil {
 			return err
+		}
+		if row.Type == TypeLedgerEntry {
+			if err := refreshSubscriptionForLedgerTx(ctx, tx, ownerID, subID); err != nil {
+				return err
+			}
 		}
 		tags, err := loadTagIDs(ctx, tx, id)
 		if err != nil {

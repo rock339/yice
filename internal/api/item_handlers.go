@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -10,6 +11,40 @@ import (
 )
 
 func timeNowDate() string { return time.Now().UTC().Format("2006-01-02") }
+
+func satAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
+func satMulInt64(a, b int64) int64 {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	if a > 0 {
+		if b > 0 {
+			if a > math.MaxInt64/b {
+				return math.MaxInt64
+			}
+		} else if b < math.MinInt64/a {
+			return math.MinInt64
+		}
+	} else {
+		if b > 0 {
+			if a < math.MinInt64/b {
+				return math.MinInt64
+			}
+		} else if a < math.MaxInt64/b {
+			return math.MaxInt64
+		}
+	}
+	return a * b
+}
 
 func addDays(date string, n int) string {
 	t, _ := time.Parse("2006-01-02", date)
@@ -855,22 +890,26 @@ func (s *Server) handleSubscriptionSummary(w http.ResponseWriter, r *http.Reques
 			sum = &summary{Currency: term.Currency}
 			byCur[term.Currency] = sum
 		}
+		interval := int64(term.Interval)
+		if interval < 1 {
+			interval = 1
+		}
 		var monthly int64
 		switch term.Freq {
 		case "DAILY":
-			monthly = term.AmountMinor * 365 / 12 / int64(term.Interval)
+			monthly = satMulInt64(term.AmountMinor, 365) / 12 / interval
 		case "WEEKLY":
-			monthly = term.AmountMinor * 52 / 12 / int64(term.Interval)
+			monthly = satMulInt64(term.AmountMinor, 52) / 12 / interval
 		case "MONTHLY":
-			monthly = term.AmountMinor / int64(term.Interval)
+			monthly = term.AmountMinor / interval
 		case "YEARLY":
-			monthly = term.AmountMinor / 12 / int64(term.Interval)
+			monthly = term.AmountMinor / 12 / interval
 		}
-		sum.MonthlyMinor += monthly
-		sum.YearlyMinor += monthly * 12
+		sum.MonthlyMinor = satAddInt64(sum.MonthlyMinor, monthly)
+		sum.YearlyMinor = satAddInt64(sum.YearlyMinor, satMulInt64(monthly, 12))
 		dates, err := s.Store.SubscriptionOccurrencesForExport(r.Context(), info.User.ID, sub.ID, today, to30)
 		if err == nil {
-			sum.Upcoming30dMinor += int64(len(dates)) * term.AmountMinor
+			sum.Upcoming30dMinor = satAddInt64(sum.Upcoming30dMinor, satMulInt64(int64(len(dates)), term.AmountMinor))
 		}
 	}
 	out := []*summary{}

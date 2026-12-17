@@ -356,8 +356,11 @@ func (s *Store) SyncPull(ctx context.Context, ownerID string, cursor int64, limi
 	if cursor < 0 {
 		return nil, cursor, false, 0, fmt.Errorf("%w: cursor must be >= 0", ErrInvalid)
 	}
-	if limit <= 0 || limit > 500 {
+	if limit <= 0 {
 		limit = 200
+	}
+	if limit > 500 {
+		return nil, cursor, false, 0, fmt.Errorf("%w: limit must be between 1 and 500", ErrInvalid)
 	}
 	maxSeq, err := s.maxChangeSeq(ctx, ownerID)
 	if err != nil {
@@ -996,11 +999,38 @@ func (s *Store) applyCompletionMutation(ctx context.Context, ownerID string, m M
 	if _, err := loadItemRow(ctx, s.DB, ownerID, itemID, false); err != nil {
 		return PushResult{OpID: m.OpID, Status: "rejected", Error: "not_found"}
 	}
+	var existingRev int64
+	exists := true
+	err := s.DB.QueryRowContext(ctx, `SELECT rev FROM yice_todo_completions WHERE item_id=? AND occurrence_key=?`, itemID, occKey).Scan(&existingRev)
+	if errors.Is(err, sql.ErrNoRows) {
+		exists = false
+	} else if err != nil {
+		return PushResult{OpID: m.OpID, Status: "rejected", Error: "internal_error"}
+	}
 	if m.Op == "delete" {
-		if _, err := s.UncompleteTodo(ctx, ownerID, itemID, occKey); err != nil {
-			return s.mutationErr(ctx, ownerID, m, err)
+		if exists {
+			if m.BaseRev <= 0 || existingRev != m.BaseRev {
+				cur, _, _, _ := loadEntityForSync(ctx, s.DB, ownerID, KindTodoCompletion, m.ID)
+				return s.conflictResult(ctx, ownerID, m, cur)
+			}
+			if _, err := s.UncompleteTodo(ctx, ownerID, itemID, occKey); err != nil {
+				return s.mutationErr(ctx, ownerID, m, err)
+			}
+			return PushResult{OpID: m.OpID, Status: "applied", Rev: existingRev + 1}
 		}
-		return PushResult{OpID: m.OpID, Status: "applied", Rev: m.BaseRev + 1}
+		if m.BaseRev != 0 {
+			cur, _, _, _ := loadEntityForSync(ctx, s.DB, ownerID, KindTodoCompletion, m.ID)
+			return s.conflictResult(ctx, ownerID, m, cur)
+		}
+		return PushResult{OpID: m.OpID, Status: "applied"}
+	}
+	if exists {
+		if m.BaseRev <= 0 || existingRev != m.BaseRev {
+			cur, _, _, _ := loadEntityForSync(ctx, s.DB, ownerID, KindTodoCompletion, m.ID)
+			return s.conflictResult(ctx, ownerID, m, cur)
+		}
+	} else if m.BaseRev != 0 {
+		return PushResult{OpID: m.OpID, Status: "rejected", Error: "base_rev_must_be_0"}
 	}
 	if _, err := s.CompleteTodo(ctx, ownerID, itemID, occKey); err != nil {
 		return s.mutationErr(ctx, ownerID, m, err)

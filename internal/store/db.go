@@ -16,7 +16,7 @@ import (
 	"time"
 	_ "time/tzdata"
 
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
 )
 
 var (
@@ -39,6 +39,13 @@ type Store struct {
 
 // Open opens (and migrates) the SQLite database at path.
 func Open(path string) (*Store, error) {
+	return openWithConns(path, 1)
+}
+
+func openWithConns(path string, maxConns int) (*Store, error) {
+	if maxConns < 1 {
+		maxConns = 1
+	}
 	if path != ":memory:" {
 		if dir := filepath.Dir(path); dir != "." && dir != "" {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -60,8 +67,8 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
+	db.SetMaxOpenConns(maxConns)
+	db.SetMaxIdleConns(maxConns)
 	dir := "."
 	if path != ":memory:" {
 		dir = filepath.Dir(path)
@@ -227,23 +234,70 @@ func Now() string { return time.Now().UTC().Format(time.RFC3339) }
 // NowMs returns current UTC time in milliseconds.
 func NowMs() int64 { return time.Now().UTC().UnixMilli() }
 
-// Tx runs fn inside a transaction, rolling back on error or panic.
+// IsBusyError reports whether err is a SQLite lock/busy error that can be
+// retried safely.
+func IsBusyError(err error) bool {
+	return isSQLiteBusy(err)
+}
+
+func isSQLiteBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	var se *sqlite.Error
+	if errors.As(err, &se) {
+		switch se.Code() & 0xFF {
+		case 5, 6: // SQLITE_BUSY, SQLITE_LOCKED (including extended codes)
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") || strings.Contains(msg, "database is locked") || strings.Contains(msg, "database table is locked")
+}
+
+// Tx runs fn inside a transaction, rolling back on error or panic. SQLite
+// busy/locked errors are retried a bounded number of times so transient write
+// contention never surfaces as an opaque failure.
 func (s *Store) Tx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	const maxAttempts = 6
+	var err error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		err = s.txOnce(ctx, fn)
+		if err == nil || !isSQLiteBusy(err) || ctx.Err() != nil || attempt == maxAttempts {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(time.Duration(attempt*20) * time.Millisecond):
+		}
+	}
+	return err
+}
+
+func (s *Store) txOnce(ctx context.Context, fn func(tx *sql.Tx) error) (err error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
+	done := false
 	defer func() {
 		if p := recover(); p != nil {
 			_ = tx.Rollback()
 			panic(p)
 		}
+		if !done {
+			_ = tx.Rollback()
+		}
 	}()
 	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	done = true
+	return nil
 }
 
 func normalizeTimestamp(s string) (string, error) {

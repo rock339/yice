@@ -20,8 +20,9 @@ import (
 
 const MaxAttachmentBytes = 10 << 20
 
-// MaxAttachmentPixels bounds decoded image dimensions to avoid decompression bombs.
-const MaxAttachmentPixels = 100_000_000
+// MaxAttachmentPixels bounds decoded image dimensions to avoid decompression
+// bombs; decoded RGBA memory is roughly 4 bytes per pixel.
+const MaxAttachmentPixels = 25_000_000
 
 func (s *Store) AttachmentsDir() string {
 	return filepath.Join(s.Dir, "attachments")
@@ -38,8 +39,11 @@ func DetectImageMime(data []byte) (string, int, int, error) {
 	if err != nil {
 		return "", 0, 0, fmt.Errorf("%w: unsupported or corrupt image", ErrInvalid)
 	}
-	if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > MaxAttachmentPixels {
+	if cfg.Width <= 0 || cfg.Height <= 0 {
 		return "", 0, 0, fmt.Errorf("%w: invalid image dimensions", ErrInvalid)
+	}
+	if int64(cfg.Width)*int64(cfg.Height) > MaxAttachmentPixels {
+		return "", 0, 0, fmt.Errorf("%w: image %dx%d exceeds the %d pixel limit", ErrInvalid, cfg.Width, cfg.Height, MaxAttachmentPixels)
 	}
 	img, decodedFormat, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
