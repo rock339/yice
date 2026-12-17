@@ -109,10 +109,10 @@ public struct SyncRecord: Codable, Hashable, Sendable {
     public var kind: String
     public var id: String
     public var rev: Int64
-    public var deletedAt: Int64?
+    public var deletedAt: YiceTimestamp?
     public var data: JSONValue?
 
-    public init(kind: String, id: String, rev: Int64, deletedAt: Int64? = nil, data: JSONValue? = nil) {
+    public init(kind: String, id: String, rev: Int64, deletedAt: YiceTimestamp? = nil, data: JSONValue? = nil) {
         self.kind = kind
         self.id = id
         self.rev = rev
@@ -121,7 +121,7 @@ public struct SyncRecord: Codable, Hashable, Sendable {
     }
 
     public var key: String { "\(kind):\(id)" }
-    public var isTombstone: Bool { deletedAt != nil || data?["deleted_at"]?.intValue != nil }
+    public var isTombstone: Bool { deletedAt != nil || data?["deleted_at"]?.stringValue != nil }
 }
 
 /// 同步冲突记录（G5）：保留本地草稿与当前服务端版本，不静默覆盖。

@@ -59,7 +59,7 @@ public struct SyncReport: Sendable {
 }
 
 /// 单一 yice 后端的同步编排器：
-/// - bootstrap（无游标或 `resync_required`）：单事务快照 + 游标重建
+/// - bootstrap（无游标或 `cursor_expired` + `details.resync_required`）：单事务快照 + 游标重建
 /// - push：`POST /api/v1/sync/push`，`Idempotency-Key` 复用，逐条 applied/conflict/rejected
 /// - pull：`GET /api/v1/sync/pull?cursor&limit`，按序应用并提交本地事务后才推进游标
 /// - `projection_epoch` 变化写入本地，供日历缓存失效
@@ -156,7 +156,7 @@ public actor SyncEngine {
 
     private func bootstrap(client: YiceAPIClient, report: inout SyncReport) async throws {
         let response = try await client.bootstrap()
-        let mapped = mapChanges(response.changes)
+        let mapped = mapBootstrapEntities(response.entities)
         let result = await store.applyBootstrap(
             entries: mapped.entries,
             records: mapped.records,
@@ -327,8 +327,10 @@ public actor SyncEngine {
             report.projectionEpoch = response.projectionEpoch
             pages += 1
 
-            // 只有服务端给出更靠后的游标才继续翻页；空页或重复游标即停止。
-            guard let returnedNext = response.nextCursor, returnedNext > cursor else {
+            // 只有服务端给出更靠后的游标且 has_more 才继续翻页；空页或重复游标即停止。
+            guard response.hasMore,
+                  let returnedNext = response.nextCursor,
+                  returnedNext > cursor else {
                 break
             }
         }
@@ -343,11 +345,40 @@ public actor SyncEngine {
         var deletedCount: Int { deletedEntrySourceIDs.count }
     }
 
+    private func mapBootstrapEntities(_ entities: [SyncBootstrapEntity]) -> MappedChanges {
+        var mapped = MappedChanges()
+        for entity in entities {
+            let deletedAt = deletedTimestamp(in: entity.data)
+            mapped.records.append(SyncRecord(
+                kind: entity.kind.rawValue,
+                id: entity.id,
+                rev: entity.rev,
+                deletedAt: deletedAt,
+                data: entity.data
+            ))
+            guard entity.kind == .item else { continue }
+            if deletedAt != nil {
+                mapped.deletedEntrySourceIDs.append(entity.id)
+                continue
+            }
+            guard let data = entity.data,
+                  let item = try? data.decode(SyncItemData.self),
+                  let entry = SyncItemMapper.toEntry(item: item, calendar: calendar) else {
+                continue
+            }
+            var stored = entry
+            stored.rev = entity.rev
+            mapped.entries.append(stored)
+        }
+        return mapped
+    }
+
     private func mapChanges(_ changes: [SyncChange]) -> MappedChanges {
         var mapped = MappedChanges()
         for change in changes {
-            let dataDeletedAt = change.data?["deleted_at"]?.intValue
-            let deletedAt: Int64? = dataDeletedAt ?? (change.op == .delete ? (change.changedAt ?? 0) : nil)
+            let dataDeletedAt = deletedTimestamp(in: change.data)
+            let deletedAt: YiceTimestamp? = dataDeletedAt
+                ?? (change.op == .delete ? (change.changedAt ?? YiceTimestamp(date: Date(timeIntervalSince1970: 0))) : nil)
             mapped.records.append(SyncRecord(
                 kind: change.kind.rawValue,
                 id: change.id,
@@ -370,5 +401,10 @@ public actor SyncEngine {
             mapped.entries.append(stored)
         }
         return mapped
+    }
+
+    private func deletedTimestamp(in data: JSONValue?) -> YiceTimestamp? {
+        guard let raw = data?["deleted_at"]?.stringValue else { return nil }
+        return YiceTimestamp(string: raw)
     }
 }

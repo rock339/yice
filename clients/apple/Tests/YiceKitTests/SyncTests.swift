@@ -47,23 +47,24 @@ final class SyncTests: XCTestCase {
         id: String,
         title: String,
         rev: Int,
-        createdAt: Int64 = 1_700_000_000_000,
-        updatedAt: Int64 = 1_700_000_100_000,
-        deletedAt: Int64? = nil,
+        createdAt: String = "2023-11-14T22:13:20Z",
+        updatedAt: String = "2023-11-14T22:15:00Z",
+        deletedAt: String? = nil,
         dueDate: String? = "2026-12-20"
     ) -> [String: Any] {
-        var todo: [String: Any] = ["status": "open", "priority": 0]
-        if let dueDate { todo["due_date"] = dueDate }
         var data: [String: Any] = [
             "id": id,
             "type": "todo",
             "title": title,
             "body_md": "",
+            "tag_ids": [],
             "created_at": createdAt,
             "updated_at": updatedAt,
             "rev": rev,
-            "todo": todo,
+            "status": "open",
+            "priority": 0,
         ]
+        if let dueDate { data["due_date"] = dueDate }
         if let deletedAt { data["deleted_at"] = deletedAt }
         return data
     }
@@ -74,8 +75,9 @@ final class SyncTests: XCTestCase {
             "type": "memo",
             "title": title,
             "body_md": body,
-            "created_at": 1_700_000_000_000,
-            "updated_at": 1_700_000_100_000,
+            "tag_ids": [],
+            "created_at": "2023-11-14T22:13:20Z",
+            "updated_at": "2023-11-14T22:15:00Z",
             "rev": rev,
         ]
     }
@@ -87,7 +89,7 @@ final class SyncTests: XCTestCase {
         rev: Int,
         op: String = "upsert",
         data: Any? = nil,
-        changedAt: Int64 = 1_700_000_200_000
+        changedAt: String = "2023-11-14T22:16:40Z"
     ) -> [String: Any] {
         var value: [String: Any] = [
             "seq": seq,
@@ -127,23 +129,29 @@ final class SyncTests: XCTestCase {
         let bootstrap: [String: Any] = [
             "cursor": 10,
             "projection_epoch": 3,
-            "changes": [change(seq: 5, id: "remote-1", rev: 1, data: todoItemData(id: "remote-1", title: "远端1", rev: 1))],
+            "entities": [
+                ["kind": "item", "id": "remote-1", "rev": 1, "data": todoItemData(id: "remote-1", title: "远端1", rev: 1)],
+            ],
         ]
         let push: [String: Any] = [
             "projection_epoch": 4,
             "results": [["op_id": opID, "status": "applied", "rev": 7]],
         ]
         let pull1: [String: Any] = [
+            "cursor": 12,
             "next_cursor": 12,
+            "has_more": true,
             "projection_epoch": 4,
             "changes": [
-                change(seq: 11, id: "remote-1", rev: 2, op: "delete", data: ["deleted_at": 1_700_000_200_000]),
+                change(seq: 11, id: "remote-1", rev: 2, op: "delete", data: ["deleted_at": "2023-11-14T22:16:40Z"]),
                 change(seq: 12, id: "remote-2", rev: 1, data: memoItemData(id: "remote-2", title: "远端备忘", body: "正文", rev: 1)),
                 change(seq: 13, kind: "reminder", id: "rem-1", rev: 1, data: ["item_id": "remote-2", "enabled": true]),
             ],
         ]
         let pull2: [String: Any] = [
-            "next_cursor": NSNull(),
+            "cursor": 12,
+            "next_cursor": 12,
+            "has_more": false,
             "projection_epoch": 4,
             "changes": [],
         ]
@@ -208,15 +216,16 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(mutations[0]["kind"] as? String, "item")
         XCTAssertEqual(mutations[0]["id"] as? String, "local-1")
         XCTAssertEqual(mutations[0]["op"] as? String, "upsert")
-        XCTAssertTrue(mutations[0]["base_rev"] == nil || mutations[0]["base_rev"] is NSNull)
+        XCTAssertEqual(mutations[0]["base_rev"] as? Int, 0)
         let data = try XCTUnwrap(mutations[0]["data"] as? [String: Any])
         XCTAssertEqual(data["type"] as? String, "todo")
         XCTAssertEqual(data["title"] as? String, "本地任务")
         XCTAssertEqual(data["body_md"] as? String, "本地备注")
-        let todo = try XCTUnwrap(data["todo"] as? [String: Any])
-        XCTAssertEqual(todo["list_id"] as? String, "l1")
-        XCTAssertEqual(todo["due_date"] as? String, "2026-12-17")
-        XCTAssertEqual(todo["status"] as? String, "open")
+        XCTAssertEqual(data["list_id"] as? String, "l1")
+        XCTAssertEqual(data["due_date"] as? String, "2026-12-17")
+        XCTAssertEqual(data["status"] as? String, "open")
+        XCTAssertNotNil(data["created_at"] as? String)
+        XCTAssertNotNil(data["updated_at"] as? String)
     }
 
     func testConflictAndRejectedDoNotBlockOtherMutations() async throws {
@@ -229,7 +238,7 @@ final class SyncTests: XCTestCase {
         let opB = pending.first { $0.entryID == b.id }!.opID
         let opC = pending.first { $0.entryID == c.id }!.opID
 
-        let bootstrap: [String: Any] = ["cursor": 1, "projection_epoch": 1, "changes": []]
+        let bootstrap: [String: Any] = ["cursor": 1, "projection_epoch": 1, "entities": []]
         let push: [String: Any] = [
             "projection_epoch": 2,
             "results": [
@@ -238,7 +247,7 @@ final class SyncTests: XCTestCase {
                 ["op_id": opC, "status": "rejected", "error": "diary_date_taken"],
             ],
         ]
-        let pull: [String: Any] = ["next_cursor": NSNull(), "projection_epoch": 2, "changes": []]
+        let pull: [String: Any] = ["cursor": 1, "next_cursor": 1, "has_more": false, "projection_epoch": 2, "changes": []]
         let transport = MockTransport([stub(json: bootstrap), stub(json: push), stub(json: pull)])
         let engine = SyncEngine(store: store, config: config(), transport: transport)
         let report = try await engine.syncNow()
@@ -268,12 +277,18 @@ final class SyncTests: XCTestCase {
         _ = await store.applySyncPull(entries: [], deletedEntrySourceIDs: [], records: [], cursor: 5, projectionEpoch: 1)
 
         let resyncError: [String: Any] = [
-            "error": ["code": "resync_required", "message": "cursor expired"],
+            "error": [
+                "code": "cursor_expired",
+                "message": "cursor expired",
+                "details": ["resync_required": true, "bootstrap": "/api/v1/sync/bootstrap"],
+            ],
         ]
         let bootstrap: [String: Any] = [
             "cursor": 20,
             "projection_epoch": 5,
-            "changes": [change(seq: 15, id: "remote-x", rev: 1, data: memoItemData(id: "remote-x", title: "快照备忘", rev: 1))],
+            "entities": [
+                ["kind": "item", "id": "remote-x", "rev": 1, "data": memoItemData(id: "remote-x", title: "快照备忘", rev: 1)],
+            ],
         ]
         let transport = MockTransport([
             stub(status: 409, json: resyncError),
@@ -299,12 +314,12 @@ final class SyncTests: XCTestCase {
         let pending = await store.pendingOutbox()
         let opID = pending[0].opID
 
-        let bootstrap: [String: Any] = ["cursor": 1, "projection_epoch": 1, "changes": []]
+        let bootstrap: [String: Any] = ["cursor": 1, "projection_epoch": 1, "entities": []]
         let pushOK: [String: Any] = [
             "projection_epoch": 1,
             "results": [["op_id": opID, "status": "applied", "rev": 3]],
         ]
-        let pull: [String: Any] = ["next_cursor": NSNull(), "projection_epoch": 1, "changes": []]
+        let pull: [String: Any] = ["cursor": 1, "next_cursor": 1, "has_more": false, "projection_epoch": 1, "changes": []]
         let transport = MockTransport([
             stub(json: bootstrap),
             stub(status: 500, raw: "{\"error\":\"boom\"}"),
@@ -381,10 +396,10 @@ final class SyncTests: XCTestCase {
             ))
         ))
         let pending = await store.pendingOutbox()
-        let bootstrap: [String: Any] = ["cursor": 0, "projection_epoch": 0, "changes": []]
+        let bootstrap: [String: Any] = ["cursor": 0, "projection_epoch": 0, "entities": []]
         let results = pending.map { ["op_id": $0.opID, "status": "applied", "rev": 1] as [String: Any] }
         let push: [String: Any] = ["projection_epoch": 1, "results": results]
-        let pull: [String: Any] = ["next_cursor": NSNull(), "projection_epoch": 1, "changes": []]
+        let pull: [String: Any] = ["cursor": 0, "next_cursor": 0, "has_more": false, "projection_epoch": 1, "changes": []]
         let transport = MockTransport([stub(json: bootstrap), stub(json: push), stub(json: pull)])
         let engine = SyncEngine(store: store, config: config(), transport: transport)
         let report = try await engine.syncNow()
@@ -401,13 +416,13 @@ final class SyncTests: XCTestCase {
             byType[type] = data
         }
         XCTAssertEqual(Set(byType.keys), Set(["diary", "event", "ledger_entry", "subscription"]))
-        XCTAssertEqual((byType["diary"]?["diary"] as? [String: Any])?["diary_date"] as? String, DayKey(date: day).isoString)
-        XCTAssertEqual((byType["event"]?["event"] as? [String: Any])?["all_day"] as? Bool, true)
-        let ledger = try XCTUnwrap(byType["ledger_entry"]?["ledger_entry"] as? [String: Any])
+        XCTAssertEqual(byType["diary"]?["diary_date"] as? String, DayKey(date: day).isoString)
+        XCTAssertEqual(byType["event"]?["all_day"] as? Bool, true)
+        let ledger = try XCTUnwrap(byType["ledger_entry"])
         XCTAssertEqual(ledger["direction"] as? String, "expense")
         XCTAssertEqual(ledger["amount_minor"] as? Int, 3_500)
         XCTAssertEqual(ledger["occurred_date"] as? String, DayKey(date: day).isoString)
-        let subscription = try XCTUnwrap(byType["subscription"]?["subscription"] as? [String: Any])
+        let subscription = try XCTUnwrap(byType["subscription"])
         let terms = try XCTUnwrap(subscription["terms"] as? [[String: Any]])
         XCTAssertEqual(terms.first?["freq"] as? String, "MONTHLY")
         XCTAssertEqual(terms.first?["amount_minor"] as? Int, 2_800)
@@ -419,16 +434,19 @@ final class SyncTests: XCTestCase {
     func testSetupAuthChangePasswordAndSessions() async throws {
         let authConfig = config(token: "sess-1")
         let transport = MockTransport([
-            stub(json: ["token": "t0", "session": ["id": "s0", "client_kind": "ios"]]),
+            stub(json: ["token": "t0", "session": ["id": "s0", "client_kind": "ios"], "csrf_token": "c0"]),
             stub(json: ["token": "t1"]),
             stub(json: ["token": "t2"]),
-            stub(json: ["token": "t3"]),
+            stub(json: ["token": "t3", "csrf_token": "c3"]),
             stub(json: [
-                "data": [["id": "s1", "client_kind": "ios", "device_name": "iPhone", "created_at": 1, "expires_at": 2]],
-                "meta": ["next_cursor": "", "has_more": false],
+                "sessions": [[
+                    "id": "s1", "client_kind": "ios", "device_name": "iPhone",
+                    "created_at": "2023-11-14T22:13:20Z", "expires_at": "2023-11-14T22:13:22Z",
+                ]],
+                "total": 1, "limit": 200, "offset": 0,
             ]),
-            stubNoContent(),
-            stubNoContent(),
+            stub(json: ["revoked": true]),
+            stub(json: ["revoked": true]),
             stubNoContent(),
         ])
         let client = YiceAPIClient(config: authConfig, transport: transport)
@@ -438,8 +456,9 @@ final class SyncTests: XCTestCase {
         let status = try await statusClient.setupStatus()
         XCTAssertFalse(status.isInitialized)
 
-        let session = try await client.setup(YiceSetupRequest(setupToken: "setup-tok", username: "owner", email: "o@example.com", password: "secret"))
+        let session = try await client.setup(YiceSetupRequest(token: "setup-tok", username: "owner", email: "o@example.com", password: "secret"))
         XCTAssertEqual(session.token, "t0")
+        XCTAssertEqual(session.csrfToken, "c0")
 
         let emailLogin = try await client.login(identifier: "o@example.com", password: "secret", deviceName: "iPhone")
         XCTAssertEqual(emailLogin.token, "t1")
@@ -460,18 +479,20 @@ final class SyncTests: XCTestCase {
             "/api/v1/setup",
             "/api/v1/auth/login",
             "/api/v1/auth/login",
-            "/api/v1/auth/change-password",
+            "/api/v1/auth/password",
             "/api/v1/me/sessions",
             "/api/v1/me/sessions/s1",
-            "/api/v1/me/sessions/others",
+            "/api/v1/me/sessions/revoke-others",
             "/api/v1/auth/logout",
         ])
         XCTAssertEqual(requests[0].httpMethod, "POST")
         XCTAssertNil(requests[0].value(forHTTPHeaderField: "Authorization"))
         let setupBody = try XCTUnwrap(JSONSerialization.jsonObject(with: requests[0].httpBody ?? Data()) as? [String: Any])
-        XCTAssertEqual(setupBody["setup_token"] as? String, "setup-tok")
+        XCTAssertEqual(setupBody["token"] as? String, "setup-tok")
         XCTAssertEqual(setupBody["username"] as? String, "owner")
         XCTAssertEqual(setupBody["password"] as? String, "secret")
+        XCTAssertEqual(setupBody["client_kind"] as? String, "ios")
+        XCTAssertEqual(setupBody["device_name"] as? String, "Test Device")
 
         let emailLoginBody = try XCTUnwrap(JSONSerialization.jsonObject(with: requests[1].httpBody ?? Data()) as? [String: Any])
         XCTAssertEqual(emailLoginBody["email"] as? String, "o@example.com")
@@ -491,7 +512,7 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(requests[4].httpMethod, "GET")
         XCTAssertEqual(requests[4].value(forHTTPHeaderField: "Authorization"), "Bearer sess-1")
         XCTAssertEqual(requests[5].httpMethod, "DELETE")
-        XCTAssertEqual(requests[6].httpMethod, "DELETE")
+        XCTAssertEqual(requests[6].httpMethod, "POST")
         XCTAssertEqual(requests[7].url?.path, "/api/v1/auth/logout")
         XCTAssertEqual(requests[7].httpMethod, "POST")
 
@@ -503,21 +524,28 @@ final class SyncTests: XCTestCase {
     func testAPITokenEndpoints() async throws {
         let transport = MockTransport([
             stub(json: [
-                "data": [["id": "tok0", "name": "readonly", "token_prefix": "yice_pat_", "scopes": ["read"], "created_at": 1]],
-                "meta": ["next_cursor": "", "has_more": false],
+                "tokens": [[
+                    "id": "tok0", "name": "readonly", "token_prefix": "yice_pat_",
+                    "scopes": "read", "created_at": "2023-11-14T22:13:20Z",
+                ]],
+                "total": 1, "limit": 50, "offset": 0,
             ]),
             stub(json: [
-                "token": "yice_pat_secret_once",
-                "api_token": ["id": "tok1", "name": "export", "token_prefix": "yice_pat_", "scopes": ["read"], "created_at": 2],
+                "token": [
+                    "id": "tok1", "name": "export", "token_prefix": "yice_pat_",
+                    "scopes": "read", "created_at": "2023-11-14T22:13:22Z",
+                ],
+                "secret": "yice_pat_secret_once",
             ]),
             stubNoContent(),
         ])
         let client = YiceAPIClient(config: config(token: "sess-1"), transport: transport)
         let tokens = try await client.apiTokens()
         XCTAssertEqual(tokens.map { $0.id }, ["tok0"])
-        let created = try await client.createAPIToken(name: "export", scopes: ["read"], expiresAt: 1_800_000_000_000, idempotencyKey: "idem-1")
-        XCTAssertEqual(created.token, "yice_pat_secret_once")
-        XCTAssertEqual(created.apiToken?.id, "tok1")
+        XCTAssertEqual(tokens.first?.scopes, "read")
+        let created = try await client.createAPIToken(name: "export", scopes: "read", expiresInDays: 30, idempotencyKey: "idem-1")
+        XCTAssertEqual(created.token.id, "tok1")
+        XCTAssertEqual(created.secret, "yice_pat_secret_once")
         try await client.revokeAPIToken(id: "tok1")
 
         let requests = await transport.capturedRequests()
@@ -526,8 +554,8 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(requests[1].value(forHTTPHeaderField: "Idempotency-Key"), "idem-1")
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: requests[1].httpBody ?? Data()) as? [String: Any])
         XCTAssertEqual(body["name"] as? String, "export")
-        XCTAssertEqual(body["scopes"] as? [String], ["read"])
-        XCTAssertEqual(body["expires_at"] as? Int, 1_800_000_000_000)
+        XCTAssertEqual(body["scopes"] as? String, "read")
+        XCTAssertEqual(body["expires_in_days"] as? Int, 30)
         XCTAssertEqual(requests[2].httpMethod, "DELETE")
     }
 
@@ -537,24 +565,33 @@ final class SyncTests: XCTestCase {
         let reminderJSON: [String: Any] = [
             "id": "rem-1", "item_id": "item-1", "trigger_type": "relative", "anchor": "due",
             "offset_sec": -600, "channels_mask": 3, "enabled": true, "rev": 3,
+            "created_at": "2023-11-14T22:13:20Z", "updated_at": "2023-11-14T22:13:20Z",
         ]
         let settingsJSON: [String: Any] = [
             "timezone": "Asia/Shanghai", "notify_email": "o@example.com",
             "quiet_hours_enabled": true, "quiet_start_min": 1320, "quiet_end_min": 420,
             "default_channels_mask": 1, "include_content": false,
+            "updated_at": "2023-11-14T22:13:20Z",
         ]
         let barkJSON: [String: Any] = [
             "id": "bark-1", "label": "iPhone", "server_url": "https://api.day.app",
-            "enabled": true, "last_ok_at": 1, "created_at": 1, "updated_at": 1,
+            "enabled": true, "device_key_set": true,
+            "last_ok_at": "2023-11-14T22:13:20Z",
+            "created_at": "2023-11-14T22:13:20Z", "updated_at": "2023-11-14T22:13:20Z",
+        ]
+        let channelsJSON: [String: Any] = [
+            "smtp": ["configured": true, "enabled": true, "from_address": "noreply@example.com", "password_set": true],
+            "bark_devices": [barkJSON],
+            "user_settings": settingsJSON,
         ]
         let transport = MockTransport([
-            stub(json: ["data": [reminderJSON], "meta": ["next_cursor": "", "has_more": false]]),
+            stub(json: ["reminders": [reminderJSON], "total": 1, "limit": 200, "offset": 0]),
             stub(json: reminderJSON),
             stub(json: reminderJSON),
             stubNoContent(),
+            stub(json: channelsJSON),
             stub(json: settingsJSON),
-            stub(json: settingsJSON),
-            stub(json: ["data": [barkJSON], "meta": ["next_cursor": "", "has_more": false]]),
+            stub(json: channelsJSON),
             stub(json: barkJSON),
             stub(json: barkJSON),
             stubNoContent(),
@@ -595,18 +632,18 @@ final class SyncTests: XCTestCase {
             "/api/v1/me/reminders",
             "/api/v1/me/reminders/rem-1",
             "/api/v1/me/reminders/rem-1",
-            "/api/v1/me/reminders/settings",
-            "/api/v1/me/reminders/settings",
             "/api/v1/me/notification-channels",
+            "/api/v1/me/notification-channels/settings",
             "/api/v1/me/notification-channels",
-            "/api/v1/me/notification-channels/bark-1",
-            "/api/v1/me/notification-channels/bark-1/test",
-            "/api/v1/me/notification-channels/bark-1",
+            "/api/v1/me/notification-channels/bark",
+            "/api/v1/me/notification-channels/bark/bark-1",
+            "/api/v1/me/notification-channels/bark/bark-1/test",
+            "/api/v1/me/notification-channels/bark/bark-1",
         ])
         XCTAssertEqual(requests.map { $0.httpMethod }, [
-            "GET", "POST", "PATCH", "DELETE",
-            "GET", "PATCH",
-            "GET", "POST", "PATCH", "POST", "DELETE",
+            "GET", "POST", "PUT", "DELETE",
+            "GET", "PUT",
+            "GET", "POST", "PUT", "POST", "DELETE",
         ])
         XCTAssertEqual(requests[2].value(forHTTPHeaderField: "If-Match"), "\"3\"")
         XCTAssertEqual(requests[3].value(forHTTPHeaderField: "If-Match"), "\"4\"")
@@ -721,21 +758,28 @@ final class SyncTests: XCTestCase {
 
     func testQuickInputParseEndpointAndBusinessErrorMapping() async throws {
         let parseJSON: [String: Any] = [
+            "parser_version": "2026-12-01",
             "candidates": [[
                 "type": "event",
-                "title": "评审",
-                "date": "2026-12-18",
-                "time": "14:00",
-                "all_day": false,
-                "rrule": ["freq": "WEEKLY", "interval": 1],
                 "confidence": 0.92,
+                "fields": [
+                    "type": "event",
+                    "title": "评审",
+                    "date": "2026-12-18",
+                    "time": "14:00",
+                    "all_day": false,
+                    "rrule": ["freq": "WEEKLY", "interval": 1],
+                ],
+                "missing": [],
+                "remaining_text": "评审",
             ]],
-            "missing": [],
-            "confidence": 0.92,
-            "parser_version": "2026-12-01",
         ]
         let conflictError: [String: Any] = [
-            "error": ["code": "version_conflict", "message": "stale", "current": ["rev": 9]],
+            "error": [
+                "code": "version_conflict",
+                "message": "stale",
+                "details": ["current": ["rev": 9]],
+            ],
         ]
         let setupRequired: [String: Any] = [
             "error": ["code": "setup_required", "message": "setup first"],
@@ -749,12 +793,13 @@ final class SyncTests: XCTestCase {
 
         let parsed = try await client.parseQuickInput(QuickInputParseRequest(
             text: "日程 明天 14:00 评审",
-            now: 1_797_465_600_000,
+            now: Date(timeIntervalSince1970: 1_797_465_600),
             tz: "Asia/Shanghai"
         ))
         XCTAssertEqual(parsed.parserVersion, "2026-12-01")
         XCTAssertEqual(parsed.candidates.first?.type, .event)
-        XCTAssertEqual(parsed.candidates.first?.rrule?.freq, "WEEKLY")
+        XCTAssertEqual(parsed.candidates.first?.fields?["rrule"]?["freq"]?.stringValue, "WEEKLY")
+        XCTAssertEqual(parsed.candidates.first?.remainingText, "评审")
 
         do {
             _ = try await client.updateReminder(id: "rem-1", request: YiceReminderUpdateRequest(enabled: false), ifMatchRev: 1)
@@ -778,7 +823,8 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(requests[0].url?.path, "/api/v1/quick-input/parse")
         let parseBody = try XCTUnwrap(JSONSerialization.jsonObject(with: requests[0].httpBody ?? Data()) as? [String: Any])
         XCTAssertEqual(parseBody["text"] as? String, "日程 明天 14:00 评审")
-        XCTAssertEqual(parseBody["now"] as? Int, 1_797_465_600_000)
+        let nowString = try XCTUnwrap(parseBody["now"] as? String)
+        XCTAssertNotNil(YiceTimestamp(string: nowString))
         XCTAssertEqual(parseBody["tz"] as? String, "Asia/Shanghai")
     }
 }

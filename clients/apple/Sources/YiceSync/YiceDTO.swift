@@ -1,49 +1,55 @@
 import Foundation
 import YiceDomain
 
-// MARK: - 通用分页
+// MARK: - 列表包络（{"<plural>":[...],"total","limit","offset"}）
 
-/// 游标分页响应（文档 §4 约定游标分页；具体响应包络在服务端落地时对齐）。
-public struct YicePage<T: Decodable & Sendable>: Decodable, Sendable {
-    public var data: [T]
-    public var meta: YicePageMeta?
+/// 文档 §4 约定：列表响应为 `{"<plural>":[...],"total":N,"limit":..,"offset":..}`。
+/// 使用动态键解析具体复数键，不再使用 `data + meta` 游标包络。
+public struct YiceCollection<T: Decodable & Sendable>: Decodable, Sendable {
+    public var items: [T]
+    public var total: Int?
+    public var limit: Int?
+    public var offset: Int?
 
-    private enum CodingKeys: String, CodingKey { case data, meta }
+    private struct DynamicKey: CodingKey {
+        var stringValue: String
+        var intValue: Int?
 
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        data = try container.decodeIfPresent([T].self, forKey: .data) ?? []
-        meta = try container.decodeIfPresent(YicePageMeta.self, forKey: .meta)
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) {
+            self.intValue = intValue
+            self.stringValue = "\(intValue)"
+        }
     }
 
-    public init(data: [T], meta: YicePageMeta? = nil) {
-        self.data = data
-        self.meta = meta
-    }
-}
-
-public struct YicePageMeta: Codable, Hashable, Sendable {
-    public var nextCursor: String
-    public var hasMore: Bool
-
-    private enum CodingKeys: String, CodingKey {
-        case nextCursor = "next_cursor"
-        case hasMore = "has_more"
-    }
-
-    public init(nextCursor: String = "", hasMore: Bool = false) {
-        self.nextCursor = nextCursor
-        self.hasMore = hasMore
+    public init(items: [T], total: Int? = nil, limit: Int? = nil, offset: Int? = nil) {
+        self.items = items
+        self.total = total
+        self.limit = limit
+        self.offset = offset
     }
 
     public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        nextCursor = try container.decodeIfPresent(String.self, forKey: .nextCursor) ?? ""
-        hasMore = try container.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
+        let container = try decoder.container(keyedBy: DynamicKey.self)
+        total = try container.decodeIfPresent(Int.self, forKey: DynamicKey(stringValue: "total")!)
+        limit = try container.decodeIfPresent(Int.self, forKey: DynamicKey(stringValue: "limit")!)
+        offset = try container.decodeIfPresent(Int.self, forKey: DynamicKey(stringValue: "offset")!)
+
+        var decoded: [T] = []
+        for key in container.allKeys {
+            if key.stringValue == "total" || key.stringValue == "limit" || key.stringValue == "offset" {
+                continue
+            }
+            if let value = try? container.decode([T].self, forKey: key) {
+                decoded = value
+                break
+            }
+        }
+        items = decoded
     }
 }
 
-// MARK: - 账户与会话（§6）
+// MARK: - 账户与会话（§2）
 
 public struct YiceSetupStatusResponse: Codable, Hashable, Sendable {
     public var initialized: Bool?
@@ -68,21 +74,33 @@ public struct YiceSetupStatusResponse: Codable, Hashable, Sendable {
 }
 
 public struct YiceSetupRequest: Codable, Hashable, Sendable {
-    public var setupToken: String
+    public var token: String
     public var username: String
     public var email: String?
     public var password: String
+    public var clientKind: YiceClientKind?
+    public var deviceName: String?
 
     private enum CodingKeys: String, CodingKey {
-        case setupToken = "setup_token"
-        case username, email, password
+        case token, username, email, password
+        case clientKind = "client_kind"
+        case deviceName = "device_name"
     }
 
-    public init(setupToken: String, username: String, email: String? = nil, password: String) {
-        self.setupToken = setupToken
+    public init(
+        token: String,
+        username: String,
+        email: String? = nil,
+        password: String,
+        clientKind: YiceClientKind? = nil,
+        deviceName: String? = nil
+    ) {
+        self.token = token
         self.username = username
         self.email = email
         self.password = password
+        self.clientKind = clientKind
+        self.deviceName = deviceName
     }
 }
 
@@ -92,13 +110,11 @@ public struct YiceLoginRequest: Codable, Hashable, Sendable {
     public var password: String
     public var clientKind: YiceClientKind
     public var deviceName: String?
-    public var userAgent: String?
 
     private enum CodingKeys: String, CodingKey {
         case username, email, password
         case clientKind = "client_kind"
         case deviceName = "device_name"
-        case userAgent = "user_agent"
     }
 
     public init(
@@ -106,15 +122,13 @@ public struct YiceLoginRequest: Codable, Hashable, Sendable {
         email: String? = nil,
         password: String,
         clientKind: YiceClientKind = .ios,
-        deviceName: String? = nil,
-        userAgent: String? = nil
+        deviceName: String? = nil
     ) {
         self.username = username
         self.email = email
         self.password = password
         self.clientKind = clientKind
         self.deviceName = deviceName
-        self.userAgent = userAgent
     }
 }
 
@@ -124,10 +138,10 @@ public struct YiceUserDTO: Codable, Hashable, Sendable {
     public var email: String?
     public var role: String?
     public var status: String?
-    public var createdAt: Int64?
-    public var updatedAt: Int64?
-    public var passwordChangedAt: Int64?
-    public var disabledAt: Int64?
+    public var createdAt: YiceTimestamp?
+    public var updatedAt: YiceTimestamp?
+    public var passwordChangedAt: YiceTimestamp?
+    public var disabledAt: YiceTimestamp?
 
     private enum CodingKeys: String, CodingKey {
         case id, username, email, role, status
@@ -145,18 +159,21 @@ public struct YiceSessionDTO: Codable, Hashable, Sendable {
     public var deviceName: String?
     public var userAgent: String?
     public var ip: String?
-    public var createdAt: Int64?
-    public var lastSeenAt: Int64?
-    public var expiresAt: Int64?
-    public var revokedAt: Int64?
+    public var csrfToken: String?
+    public var current: Bool?
+    public var createdAt: YiceTimestamp?
+    public var lastSeenAt: YiceTimestamp?
+    public var expiresAt: YiceTimestamp?
+    public var revokedAt: YiceTimestamp?
     public var revokeReason: String?
 
     private enum CodingKeys: String, CodingKey {
-        case id, ip
+        case id, ip, current
         case userID = "user_id"
         case clientKind = "client_kind"
         case deviceName = "device_name"
         case userAgent = "user_agent"
+        case csrfToken = "csrf_token"
         case createdAt = "created_at"
         case lastSeenAt = "last_seen_at"
         case expiresAt = "expires_at"
@@ -166,14 +183,27 @@ public struct YiceSessionDTO: Codable, Hashable, Sendable {
 }
 
 public struct YiceAuthSessionResponse: Codable, Hashable, Sendable {
-    public var token: String
+    /// 原生客户端（ios/macos）返回 Bearer token；web 会话通过 Cookie + csrf_token。
+    public var token: String?
     public var user: YiceUserDTO?
     public var session: YiceSessionDTO?
+    public var csrfToken: String?
 
-    public init(token: String, user: YiceUserDTO? = nil, session: YiceSessionDTO? = nil) {
+    private enum CodingKeys: String, CodingKey {
+        case token, user, session
+        case csrfToken = "csrf_token"
+    }
+
+    public init(
+        token: String? = nil,
+        user: YiceUserDTO? = nil,
+        session: YiceSessionDTO? = nil,
+        csrfToken: String? = nil
+    ) {
         self.token = token
         self.user = user
         self.session = session
+        self.csrfToken = csrfToken
     }
 }
 
@@ -219,11 +249,12 @@ public struct YiceAPITokenDTO: Codable, Hashable, Sendable {
     public var id: String
     public var name: String
     public var tokenPrefix: String?
-    public var scopes: [String]
-    public var createdAt: Int64?
-    public var lastSeenAt: Int64?
-    public var expiresAt: Int64?
-    public var revokedAt: Int64?
+    /// 文档 §2.4：范围字符串 `read` 或 `write`。
+    public var scopes: String
+    public var createdAt: YiceTimestamp?
+    public var lastSeenAt: YiceTimestamp?
+    public var expiresAt: YiceTimestamp?
+    public var revokedAt: YiceTimestamp?
 
     private enum CodingKeys: String, CodingKey {
         case id, name, scopes
@@ -237,34 +268,30 @@ public struct YiceAPITokenDTO: Codable, Hashable, Sendable {
 
 public struct YiceCreateAPITokenRequest: Codable, Hashable, Sendable {
     public var name: String
-    /// `read` / `write`
-    public var scopes: [String]
-    public var expiresAt: Int64?
+    /// 文档 §2.4：`read` 或 `write`，默认 `write`。
+    public var scopes: String
+    /// 文档 §2.4：默认 90 天，最大 365 天。
+    public var expiresInDays: Int
 
     private enum CodingKeys: String, CodingKey {
         case name, scopes
-        case expiresAt = "expires_at"
+        case expiresInDays = "expires_in_days"
     }
 
-    public init(name: String, scopes: [String] = ["read"], expiresAt: Int64? = nil) {
+    public init(name: String, scopes: String = "write", expiresInDays: Int = 90) {
         self.name = name
         self.scopes = scopes
-        self.expiresAt = expiresAt
+        self.expiresInDays = expiresInDays
     }
 }
 
 public struct YiceCreateAPITokenResponse: Codable, Hashable, Sendable {
-    /// 明文只在创建时返回一次，服务端只存哈希与前缀。
-    public var token: String
-    public var apiToken: YiceAPITokenDTO?
-
-    private enum CodingKeys: String, CodingKey {
-        case token
-        case apiToken = "api_token"
-    }
+    /// 文档 §2.4：`201 {"token":{...},"secret":"yice_pat_..."}`。
+    public var token: YiceAPITokenDTO
+    public var secret: String
 }
 
-// MARK: - 同步协议（§4.2）
+// MARK: - 同步协议（§6）
 
 /// 文档把 `op` 定义为字符串字段；客户端仅使用 `upsert` / `delete`，保留 RawRepresentable 便于与服务端对齐。
 public struct SyncOp: RawRepresentable, Codable, Hashable, Sendable {
@@ -278,18 +305,16 @@ public struct SyncOp: RawRepresentable, Codable, Hashable, Sendable {
     public static let delete = SyncOp(rawValue: "delete")
 }
 
-/// 可同步实体类型：六类记录挂在 `item`，字典/重复/完成/清单/提醒/附件各自作为同步实体。
+/// 可同步实体类型：六类记录挂在 `item`，字典/按次完成/例外/提醒/附件各自作为同步实体。
+/// 文档 §6：标签、重复规则、订阅条款并入 `item`，不存在独立的 item_tag / recurrence_rule / todo_checklist_item。
 public enum SyncEntityKind: String, Codable, Hashable, Sendable, CaseIterable {
     case item
     case list
     case account
     case category
     case tag
-    case itemTag = "item_tag"
-    case recurrenceRule = "recurrence_rule"
     case recurrenceException = "recurrence_exception"
     case todoCompletion = "todo_completion"
-    case todoChecklistItem = "todo_checklist_item"
     case reminder
     case attachment
 }
@@ -324,18 +349,14 @@ public struct SyncMutation: Codable, Hashable, Sendable {
         self.data = data
     }
 
-    /// 固定输出 §4.2 定义的字段名与 null 形态，便于服务端严格按契约解析。
+    /// 固定输出 §6.3 定义的字段名与 null 形态：新建时 `base_rev` 必须为数字 `0`。
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(opID, forKey: .opID)
         try container.encode(kind, forKey: .kind)
         try container.encode(id, forKey: .id)
         try container.encode(op, forKey: .op)
-        if let baseRev {
-            try container.encode(baseRev, forKey: .baseRev)
-        } else {
-            try container.encodeNil(forKey: .baseRev)
-        }
+        try container.encode(baseRev ?? 0, forKey: .baseRev)
         if let data {
             try container.encode(data, forKey: .data)
         } else {
@@ -408,7 +429,7 @@ public struct SyncChange: Codable, Hashable, Sendable {
     public var id: String
     public var rev: Int64
     public var op: SyncOp
-    public var changedAt: Int64?
+    public var changedAt: YiceTimestamp?
     public var data: JSONValue?
 
     private enum CodingKeys: String, CodingKey {
@@ -422,7 +443,7 @@ public struct SyncChange: Codable, Hashable, Sendable {
         id: String,
         rev: Int64,
         op: SyncOp,
-        changedAt: Int64? = nil,
+        changedAt: YiceTimestamp? = nil,
         data: JSONValue? = nil
     ) {
         self.seq = seq
@@ -436,43 +457,67 @@ public struct SyncChange: Codable, Hashable, Sendable {
 }
 
 public struct SyncPullResponse: Codable, Hashable, Sendable {
-    public var changes: [SyncChange]
-    /// 下一页游标；仅当客户端提交本地事务后才持久化。
+    public var cursor: Int64
     public var nextCursor: Int64?
+    public var hasMore: Bool
     public var projectionEpoch: Int64
+    public var changes: [SyncChange]
 
     private enum CodingKeys: String, CodingKey {
-        case changes
+        case cursor, changes
         case nextCursor = "next_cursor"
+        case hasMore = "has_more"
         case projectionEpoch = "projection_epoch"
     }
 
-    public init(changes: [SyncChange], nextCursor: Int64?, projectionEpoch: Int64) {
-        self.changes = changes
+    public init(
+        cursor: Int64,
+        nextCursor: Int64?,
+        hasMore: Bool,
+        projectionEpoch: Int64,
+        changes: [SyncChange]
+    ) {
+        self.cursor = cursor
         self.nextCursor = nextCursor
+        self.hasMore = hasMore
         self.projectionEpoch = projectionEpoch
+        self.changes = changes
+    }
+}
+
+/// 文档 §6.2 快照实体：`{kind,id,rev,data}`（无 seq/op/changed_at）。
+public struct SyncBootstrapEntity: Codable, Hashable, Sendable {
+    public var kind: SyncEntityKind
+    public var id: String
+    public var rev: Int64
+    public var data: JSONValue?
+
+    public init(kind: SyncEntityKind, id: String, rev: Int64, data: JSONValue? = nil) {
+        self.kind = kind
+        self.id = id
+        self.rev = rev
+        self.data = data
     }
 }
 
 public struct SyncBootstrapResponse: Codable, Hashable, Sendable {
     public var cursor: Int64
     public var projectionEpoch: Int64
-    /// 单事务快照；形状与 pull 的 changes 一致，包含墓碑与全部可同步实体。
-    public var changes: [SyncChange]
+    public var entities: [SyncBootstrapEntity]
 
     private enum CodingKeys: String, CodingKey {
-        case cursor, changes
+        case cursor, entities
         case projectionEpoch = "projection_epoch"
     }
 
-    public init(cursor: Int64, projectionEpoch: Int64, changes: [SyncChange]) {
+    public init(cursor: Int64, projectionEpoch: Int64, entities: [SyncBootstrapEntity]) {
         self.cursor = cursor
         self.projectionEpoch = projectionEpoch
-        self.changes = changes
+        self.entities = entities
     }
 }
 
-// MARK: - 记录类型与类型侧表（§2）
+// MARK: - 记录类型与类型侧表（§3）
 
 public enum YiceItemType: String, Codable, Hashable, Sendable, CaseIterable {
     case todo
@@ -484,34 +529,31 @@ public enum YiceItemType: String, Codable, Hashable, Sendable, CaseIterable {
 }
 
 public struct SyncRecurrenceRuleData: Codable, Hashable, Sendable {
-    public var itemID: String?
     /// DAILY / WEEKLY / MONTHLY / YEARLY
     public var freq: String
     public var interval: Int
     public var byday: [String]?
     public var count: Int?
-    public var until: Int64?
+    /// 文档 §13.8：接受日期或 RFC 3339 时间戳。
+    public var until: YiceTimestamp?
     public var tz: String
     /// `skip`（日程/待办）或 `clamp`（订阅钳到月末）
     public var invalidDatePolicy: String?
 
     private enum CodingKeys: String, CodingKey {
         case freq, interval, byday, count, until, tz
-        case itemID = "item_id"
         case invalidDatePolicy = "invalid_date_policy"
     }
 
     public init(
-        itemID: String? = nil,
         freq: String,
         interval: Int = 1,
         byday: [String]? = nil,
         count: Int? = nil,
-        until: Int64? = nil,
+        until: YiceTimestamp? = nil,
         tz: String,
         invalidDatePolicy: String? = nil
     ) {
-        self.itemID = itemID
         self.freq = freq
         self.interval = interval
         self.byday = byday
@@ -519,152 +561,6 @@ public struct SyncRecurrenceRuleData: Codable, Hashable, Sendable {
         self.until = until
         self.tz = tz
         self.invalidDatePolicy = invalidDatePolicy
-    }
-}
-
-public struct SyncTodoData: Codable, Hashable, Sendable {
-    public var listID: String?
-    public var status: String?
-    public var dueDate: String?
-    public var dueAt: Int64?
-    public var dueTZ: String?
-    public var priority: Int?
-    public var completedAt: Int64?
-    public var recurrence: SyncRecurrenceRuleData?
-
-    private enum CodingKeys: String, CodingKey {
-        case status, priority, recurrence
-        case listID = "list_id"
-        case dueDate = "due_date"
-        case dueAt = "due_at"
-        case dueTZ = "due_tz"
-        case completedAt = "completed_at"
-    }
-
-    public init(
-        listID: String? = nil,
-        status: String? = nil,
-        dueDate: String? = nil,
-        dueAt: Int64? = nil,
-        dueTZ: String? = nil,
-        priority: Int? = nil,
-        completedAt: Int64? = nil,
-        recurrence: SyncRecurrenceRuleData? = nil
-    ) {
-        self.listID = listID
-        self.status = status
-        self.dueDate = dueDate
-        self.dueAt = dueAt
-        self.dueTZ = dueTZ
-        self.priority = priority
-        self.completedAt = completedAt
-        self.recurrence = recurrence
-    }
-}
-
-public struct SyncDiaryData: Codable, Hashable, Sendable {
-    public var ownerID: String?
-    /// 本地日期 `YYYY-MM-DD`，同一 owner 唯一。
-    public var diaryDate: String
-
-    private enum CodingKeys: String, CodingKey {
-        case ownerID = "owner_id"
-        case diaryDate = "diary_date"
-    }
-
-    public init(ownerID: String? = nil, diaryDate: String) {
-        self.ownerID = ownerID
-        self.diaryDate = diaryDate
-    }
-}
-
-public struct SyncEventData: Codable, Hashable, Sendable {
-    public var startsAt: Int64?
-    public var endsAt: Int64?
-    public var startDate: String?
-    public var endDate: String?
-    public var allDay: Bool?
-    public var tz: String?
-    public var location: String?
-    public var recurrence: SyncRecurrenceRuleData?
-
-    private enum CodingKeys: String, CodingKey {
-        case allDay = "all_day"
-        case tz, location, recurrence
-        case startsAt = "starts_at"
-        case endsAt = "ends_at"
-        case startDate = "start_date"
-        case endDate = "end_date"
-    }
-
-    public init(
-        startsAt: Int64? = nil,
-        endsAt: Int64? = nil,
-        startDate: String? = nil,
-        endDate: String? = nil,
-        allDay: Bool? = nil,
-        tz: String? = nil,
-        location: String? = nil,
-        recurrence: SyncRecurrenceRuleData? = nil
-    ) {
-        self.startsAt = startsAt
-        self.endsAt = endsAt
-        self.startDate = startDate
-        self.endDate = endDate
-        self.allDay = allDay
-        self.tz = tz
-        self.location = location
-        self.recurrence = recurrence
-    }
-}
-
-public struct SyncLedgerEntryData: Codable, Hashable, Sendable {
-    public var occurredDate: String
-    /// `expense` / `income` / `transfer`
-    public var direction: String
-    public var amountMinor: Int64
-    public var currency: String
-    public var accountID: String?
-    public var toAccountID: String?
-    public var categoryID: String?
-    public var subscriptionID: String?
-    public var periodKey: String?
-    public var voidedAt: Int64?
-
-    private enum CodingKeys: String, CodingKey {
-        case direction, currency
-        case occurredDate = "occurred_date"
-        case amountMinor = "amount_minor"
-        case accountID = "account_id"
-        case toAccountID = "to_account_id"
-        case categoryID = "category_id"
-        case subscriptionID = "subscription_id"
-        case periodKey = "period_key"
-        case voidedAt = "voided_at"
-    }
-
-    public init(
-        occurredDate: String,
-        direction: String,
-        amountMinor: Int64,
-        currency: String,
-        accountID: String? = nil,
-        toAccountID: String? = nil,
-        categoryID: String? = nil,
-        subscriptionID: String? = nil,
-        periodKey: String? = nil,
-        voidedAt: Int64? = nil
-    ) {
-        self.occurredDate = occurredDate
-        self.direction = direction
-        self.amountMinor = amountMinor
-        self.currency = currency
-        self.accountID = accountID
-        self.toAccountID = toAccountID
-        self.categoryID = categoryID
-        self.subscriptionID = subscriptionID
-        self.periodKey = periodKey
-        self.voidedAt = voidedAt
     }
 }
 
@@ -679,9 +575,10 @@ public struct SyncSubscriptionTermData: Codable, Hashable, Sendable {
     public var billingDay: Int?
     public var monthEndPolicy: String?
     public var tz: String?
+    public var rev: Int64?
 
     private enum CodingKeys: String, CodingKey {
-        case id, currency, freq, interval, tz
+        case id, currency, freq, interval, tz, rev
         case subscriptionID = "subscription_id"
         case effectiveFrom = "effective_from"
         case amountMinor = "amount_minor"
@@ -699,7 +596,8 @@ public struct SyncSubscriptionTermData: Codable, Hashable, Sendable {
         interval: Int = 1,
         billingDay: Int? = nil,
         monthEndPolicy: String? = nil,
-        tz: String? = nil
+        tz: String? = nil,
+        rev: Int64? = nil
     ) {
         self.id = id
         self.subscriptionID = subscriptionID
@@ -711,70 +609,93 @@ public struct SyncSubscriptionTermData: Codable, Hashable, Sendable {
         self.billingDay = billingDay
         self.monthEndPolicy = monthEndPolicy
         self.tz = tz
+        self.rev = rev
     }
 }
 
-public struct SyncSubscriptionData: Codable, Hashable, Sendable {
-    public var status: String?
-    public var startDate: String?
-    public var endDate: String?
-    public var tz: String?
-    public var accountID: String?
-    public var categoryID: String?
-    public var terms: [SyncSubscriptionTermData]?
-
-    private enum CodingKeys: String, CodingKey {
-        case status, tz, terms
-        case startDate = "start_date"
-        case endDate = "end_date"
-        case accountID = "account_id"
-        case categoryID = "category_id"
-    }
-
-    public init(
-        status: String? = nil,
-        startDate: String? = nil,
-        endDate: String? = nil,
-        tz: String? = nil,
-        accountID: String? = nil,
-        categoryID: String? = nil,
-        terms: [SyncSubscriptionTermData]? = nil
-    ) {
-        self.status = status
-        self.startDate = startDate
-        self.endDate = endDate
-        self.tz = tz
-        self.accountID = accountID
-        self.categoryID = categoryID
-        self.terms = terms
-    }
-}
-
-/// 同步实体 `kind == item` 的 `data`。共用字段来自 `yice_items`，类型字段来自对应侧表。
+/// 同步实体 `kind == item` 的 `data`。
+/// 与服务端 `ItemCommon` + 类型侧表一致：公共字段与类型字段都扁平展开在同一个对象上，
+/// 标签通过 `tag_ids`、重复规则通过 `recurrence` 并入 item。
 public struct SyncItemData: Codable, Hashable, Sendable {
+    // 公共字段（yice_items）
     public var id: String
     public var type: YiceItemType
     public var title: String
     public var bodyMd: String
-    public var createdAt: Int64
-    public var updatedAt: Int64
-    public var deletedAt: Int64?
+    public var tagIDs: [String]?
+    public var createdAt: YiceTimestamp
+    public var updatedAt: YiceTimestamp
+    public var deletedAt: YiceTimestamp?
     public var rev: Int64
-    public var todo: SyncTodoData?
-    public var diary: SyncDiaryData?
-    public var event: SyncEventData?
-    public var ledgerEntry: SyncLedgerEntryData?
-    public var subscription: SyncSubscriptionData?
+
+    // todo 侧表
+    public var listID: String?
+    public var status: String?
+    public var dueDate: String?
+    public var dueAt: YiceTimestamp?
+    public var dueTZ: String?
+    public var priority: Int?
+    public var completedAt: YiceTimestamp?
+
+    // diary 侧表
+    public var diaryDate: String?
+
+    // event / subscription 共用日期与状态字段
+    public var startsAt: YiceTimestamp?
+    public var endsAt: YiceTimestamp?
+    public var startDate: String?
+    public var endDate: String?
+    public var allDay: Bool?
+    public var tz: String?
+    public var location: String?
+
+    // ledger_entry 侧表
+    public var occurredDate: String?
+    /// `expense` / `income`
+    public var direction: String?
+    public var amountMinor: Int64?
+    public var currency: String?
+    public var accountID: String?
+    public var toAccountID: String?
+    public var categoryID: String?
+    public var subscriptionID: String?
+    public var periodKey: String?
+    public var voidedAt: YiceTimestamp?
+
+    // subscription 侧表
+    public var terms: [SyncSubscriptionTermData]?
+    public var currentTerm: SyncSubscriptionTermData?
+
+    // 重复规则（待办/日程）
     public var recurrence: SyncRecurrenceRuleData?
 
     private enum CodingKeys: String, CodingKey {
-        case id, type, title, rev, todo, diary, event, recurrence
+        case id, type, title, rev, status, priority, tz, location, currency, direction, terms, recurrence
         case bodyMd = "body_md"
+        case tagIDs = "tag_ids"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
         case deletedAt = "deleted_at"
-        case ledgerEntry = "ledger_entry"
-        case subscription
+        case listID = "list_id"
+        case dueDate = "due_date"
+        case dueAt = "due_at"
+        case dueTZ = "due_tz"
+        case completedAt = "completed_at"
+        case diaryDate = "diary_date"
+        case startsAt = "starts_at"
+        case endsAt = "ends_at"
+        case startDate = "start_date"
+        case endDate = "end_date"
+        case allDay = "all_day"
+        case occurredDate = "occurred_date"
+        case amountMinor = "amount_minor"
+        case accountID = "account_id"
+        case toAccountID = "to_account_id"
+        case categoryID = "category_id"
+        case subscriptionID = "subscription_id"
+        case periodKey = "period_key"
+        case voidedAt = "voided_at"
+        case currentTerm = "current_term"
     }
 
     public init(
@@ -782,117 +703,135 @@ public struct SyncItemData: Codable, Hashable, Sendable {
         type: YiceItemType,
         title: String,
         bodyMd: String = "",
-        createdAt: Int64,
-        updatedAt: Int64,
-        deletedAt: Int64? = nil,
+        tagIDs: [String]? = nil,
+        createdAt: YiceTimestamp,
+        updatedAt: YiceTimestamp,
+        deletedAt: YiceTimestamp? = nil,
         rev: Int64 = 0,
-        todo: SyncTodoData? = nil,
-        diary: SyncDiaryData? = nil,
-        event: SyncEventData? = nil,
-        ledgerEntry: SyncLedgerEntryData? = nil,
-        subscription: SyncSubscriptionData? = nil,
+        listID: String? = nil,
+        status: String? = nil,
+        dueDate: String? = nil,
+        dueAt: YiceTimestamp? = nil,
+        dueTZ: String? = nil,
+        priority: Int? = nil,
+        completedAt: YiceTimestamp? = nil,
+        diaryDate: String? = nil,
+        startsAt: YiceTimestamp? = nil,
+        endsAt: YiceTimestamp? = nil,
+        startDate: String? = nil,
+        endDate: String? = nil,
+        allDay: Bool? = nil,
+        tz: String? = nil,
+        location: String? = nil,
+        occurredDate: String? = nil,
+        direction: String? = nil,
+        amountMinor: Int64? = nil,
+        currency: String? = nil,
+        accountID: String? = nil,
+        toAccountID: String? = nil,
+        categoryID: String? = nil,
+        subscriptionID: String? = nil,
+        periodKey: String? = nil,
+        voidedAt: YiceTimestamp? = nil,
+        terms: [SyncSubscriptionTermData]? = nil,
+        currentTerm: SyncSubscriptionTermData? = nil,
         recurrence: SyncRecurrenceRuleData? = nil
     ) {
         self.id = id
         self.type = type
         self.title = title
         self.bodyMd = bodyMd
+        self.tagIDs = tagIDs
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.deletedAt = deletedAt
         self.rev = rev
-        self.todo = todo
-        self.diary = diary
-        self.event = event
-        self.ledgerEntry = ledgerEntry
-        self.subscription = subscription
+        self.listID = listID
+        self.status = status
+        self.dueDate = dueDate
+        self.dueAt = dueAt
+        self.dueTZ = dueTZ
+        self.priority = priority
+        self.completedAt = completedAt
+        self.diaryDate = diaryDate
+        self.startsAt = startsAt
+        self.endsAt = endsAt
+        self.startDate = startDate
+        self.endDate = endDate
+        self.allDay = allDay
+        self.tz = tz
+        self.location = location
+        self.occurredDate = occurredDate
+        self.direction = direction
+        self.amountMinor = amountMinor
+        self.currency = currency
+        self.accountID = accountID
+        self.toAccountID = toAccountID
+        self.categoryID = categoryID
+        self.subscriptionID = subscriptionID
+        self.periodKey = periodKey
+        self.voidedAt = voidedAt
+        self.terms = terms
+        self.currentTerm = currentTerm
         self.recurrence = recurrence
     }
 }
 
-// MARK: - 其余可同步实体（§2.2 / §7 / §10.4）
+// MARK: - 其余可同步实体（§3 / §8 / §4.8）
 
 public struct SyncListData: Codable, Hashable, Sendable {
     public var id: String
-    public var ownerID: String?
     public var name: String
     public var position: Int
-    public var archivedAt: Int64?
-    public var deletedAt: Int64?
+    public var archivedAt: YiceTimestamp?
     public var rev: Int64
 
     private enum CodingKeys: String, CodingKey {
         case id, name, position, rev
-        case ownerID = "owner_id"
         case archivedAt = "archived_at"
-        case deletedAt = "deleted_at"
     }
 }
 
 public struct SyncAccountData: Codable, Hashable, Sendable {
     public var id: String
-    public var ownerID: String?
     public var name: String
     public var kind: String
     public var currency: String
     public var openingBalanceMinor: Int64
-    public var archivedAt: Int64?
-    public var deletedAt: Int64?
+    public var archivedAt: YiceTimestamp?
     public var rev: Int64
 
     private enum CodingKeys: String, CodingKey {
         case id, name, kind, currency, rev
-        case ownerID = "owner_id"
         case openingBalanceMinor = "opening_balance_minor"
         case archivedAt = "archived_at"
-        case deletedAt = "deleted_at"
     }
 }
 
 public struct SyncCategoryData: Codable, Hashable, Sendable {
     public var id: String
-    public var ownerID: String?
     public var name: String
     public var direction: String
     public var parentID: String?
-    public var archivedAt: Int64?
-    public var deletedAt: Int64?
+    public var archivedAt: YiceTimestamp?
     public var rev: Int64
 
     private enum CodingKeys: String, CodingKey {
         case id, name, direction, rev
-        case ownerID = "owner_id"
         case parentID = "parent_id"
         case archivedAt = "archived_at"
-        case deletedAt = "deleted_at"
     }
 }
 
 public struct SyncTagData: Codable, Hashable, Sendable {
     public var id: String
-    public var ownerID: String?
     public var name: String
-    public var archivedAt: Int64?
-    public var deletedAt: Int64?
+    public var archivedAt: YiceTimestamp?
     public var rev: Int64
 
     private enum CodingKeys: String, CodingKey {
         case id, name, rev
-        case ownerID = "owner_id"
         case archivedAt = "archived_at"
-        case deletedAt = "deleted_at"
-    }
-}
-
-public struct SyncItemTagData: Codable, Hashable, Sendable {
-    public var itemID: String
-    public var tagID: String
-    public var rev: Int64?
-
-    private enum CodingKeys: String, CodingKey {
-        case rev
-        case itemID = "item_id"
-        case tagID = "tag_id"
     }
 }
 
@@ -901,30 +840,27 @@ public struct SyncRecurrenceExceptionData: Codable, Hashable, Sendable {
     public var occurrenceKey: String
     /// `skip` / `override`
     public var action: String
-    public var overrideStartsAt: Int64?
-    public var overrideEndsAt: Int64?
+    public var overrideStartsAt: YiceTimestamp?
+    public var overrideEndsAt: YiceTimestamp?
     public var overrideStartDate: String?
     public var overrideEndDate: String?
-    public var overrideAllDay: Bool?
-    public var tz: String?
     public var rev: Int64?
 
     private enum CodingKeys: String, CodingKey {
-        case action, tz, rev
+        case action, rev
         case itemID = "item_id"
         case occurrenceKey = "occurrence_key"
         case overrideStartsAt = "override_starts_at"
         case overrideEndsAt = "override_ends_at"
         case overrideStartDate = "override_start_date"
         case overrideEndDate = "override_end_date"
-        case overrideAllDay = "override_all_day"
     }
 }
 
 public struct SyncTodoCompletionData: Codable, Hashable, Sendable {
     public var itemID: String
     public var occurrenceKey: String
-    public var completedAt: Int64
+    public var completedAt: YiceTimestamp
     public var rev: Int64?
 
     private enum CodingKeys: String, CodingKey {
@@ -935,28 +871,9 @@ public struct SyncTodoCompletionData: Codable, Hashable, Sendable {
     }
 }
 
-public struct SyncTodoChecklistItemData: Codable, Hashable, Sendable {
-    public var id: String
-    public var ownerID: String?
-    public var itemID: String
-    public var title: String
-    public var done: Bool
-    public var position: Int
-    public var deletedAt: Int64?
-    public var rev: Int64
-
-    private enum CodingKeys: String, CodingKey {
-        case id, title, done, position, rev
-        case ownerID = "owner_id"
-        case itemID = "item_id"
-        case deletedAt = "deleted_at"
-    }
-}
-
 /// 提醒定义（`yice_reminders`），可同步实体；`jobs` / `deliveries` 是服务端运行态，不进入同步流。
 public struct SyncReminderData: Codable, Hashable, Sendable {
     public var id: String
-    public var ownerID: String?
     public var itemID: String
     /// `relative` / `clock`
     public var triggerType: String
@@ -966,14 +883,13 @@ public struct SyncReminderData: Codable, Hashable, Sendable {
     public var timeOfDay: String?
     public var channelsMask: Int
     public var enabled: Bool
-    public var createdAt: Int64?
-    public var updatedAt: Int64?
-    public var deletedAt: Int64?
+    public var createdAt: YiceTimestamp?
+    public var updatedAt: YiceTimestamp?
+    public var deletedAt: YiceTimestamp?
     public var rev: Int64
 
     private enum CodingKeys: String, CodingKey {
         case id, anchor, enabled, rev
-        case ownerID = "owner_id"
         case itemID = "item_id"
         case triggerType = "trigger_type"
         case offsetSec = "offset_sec"
@@ -987,7 +903,6 @@ public struct SyncReminderData: Codable, Hashable, Sendable {
 
 public struct SyncAttachmentData: Codable, Hashable, Sendable {
     public var id: String
-    public var ownerID: String?
     public var itemID: String
     public var kind: String
     public var fileName: String
@@ -997,13 +912,12 @@ public struct SyncAttachmentData: Codable, Hashable, Sendable {
     public var storageKey: String?
     public var width: Int?
     public var height: Int?
-    public var createdAt: Int64?
-    public var deletedAt: Int64?
+    public var createdAt: YiceTimestamp?
+    public var deletedAt: YiceTimestamp?
     public var rev: Int64
 
     private enum CodingKeys: String, CodingKey {
         case id, kind, mime, width, height, rev
-        case ownerID = "owner_id"
         case itemID = "item_id"
         case fileName = "file_name"
         case sizeBytes = "size_bytes"
@@ -1014,7 +928,7 @@ public struct SyncAttachmentData: Codable, Hashable, Sendable {
     }
 }
 
-// MARK: - 提醒 API DTO（§7）
+// MARK: - 提醒 API DTO（§8）
 
 public struct YiceReminderCreateRequest: Codable, Hashable, Sendable {
     public var itemID: String
@@ -1096,7 +1010,7 @@ public struct YiceNotificationSettings: Codable, Hashable, Sendable {
     public var quietEndMin: Int?
     public var defaultChannelsMask: Int?
     public var includeContent: Bool?
-    public var updatedAt: Int64?
+    public var updatedAt: YiceTimestamp?
 
     private enum CodingKeys: String, CodingKey {
         case timezone, locale
@@ -1118,7 +1032,7 @@ public struct YiceNotificationSettings: Codable, Hashable, Sendable {
         quietEndMin: Int? = nil,
         defaultChannelsMask: Int? = nil,
         includeContent: Bool? = nil,
-        updatedAt: Int64? = nil
+        updatedAt: YiceTimestamp? = nil
     ) {
         self.timezone = timezone
         self.locale = locale
@@ -1132,21 +1046,57 @@ public struct YiceNotificationSettings: Codable, Hashable, Sendable {
     }
 }
 
+public struct YiceSMTPStatus: Codable, Hashable, Sendable {
+    public var configured: Bool?
+    public var enabled: Bool?
+    public var fromAddress: String?
+    public var passwordSet: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case configured, enabled
+        case fromAddress = "from_address"
+        case passwordSet = "password_set"
+    }
+}
+
+/// 文档 §8.3：`GET /me/notification-channels` 返回对象而非数组。
+public struct YiceNotificationChannelsResponse: Codable, Hashable, Sendable {
+    public var smtp: YiceSMTPStatus?
+    public var barkDevices: [YiceBarkDeviceDTO]
+    public var userSettings: YiceNotificationSettings?
+
+    private enum CodingKeys: String, CodingKey {
+        case smtp
+        case barkDevices = "bark_devices"
+        case userSettings = "user_settings"
+    }
+
+    public init(
+        smtp: YiceSMTPStatus? = nil,
+        barkDevices: [YiceBarkDeviceDTO] = [],
+        userSettings: YiceNotificationSettings? = nil
+    ) {
+        self.smtp = smtp
+        self.barkDevices = barkDevices
+        self.userSettings = userSettings
+    }
+}
+
 public struct YiceBarkDeviceDTO: Codable, Hashable, Sendable {
     public var id: String
-    public var ownerID: String?
     public var label: String
     public var serverURL: String?
     public var enabled: Bool
-    public var lastOKAt: Int64?
+    public var deviceKeySet: Bool?
+    public var lastOKAt: YiceTimestamp?
     public var lastErrorCode: String?
-    public var createdAt: Int64?
-    public var updatedAt: Int64?
+    public var createdAt: YiceTimestamp?
+    public var updatedAt: YiceTimestamp?
 
     private enum CodingKeys: String, CodingKey {
         case id, label, enabled
-        case ownerID = "owner_id"
         case serverURL = "server_url"
+        case deviceKeySet = "device_key_set"
         case lastOKAt = "last_ok_at"
         case lastErrorCode = "last_error_code"
         case createdAt = "created_at"
@@ -1199,67 +1149,72 @@ public struct YiceBarkDeviceUpdateRequest: Codable, Hashable, Sendable {
     }
 }
 
-// MARK: - 快速输入解析（§4.3）
+// MARK: - 快速输入解析（§7.2）
 
 public struct QuickInputParseRequest: Codable, Hashable, Sendable {
     public var text: String
-    /// 客户端当前时刻（UTC 毫秒），相对日期按客户端时间解析。
-    public var now: Int64
+    /// 客户端当前时刻（RFC 3339 UTC）。
+    public var now: YiceTimestamp
     /// IANA 时区标识。
     public var tz: String
 
-    public init(text: String, now: Int64, tz: String) {
+    public init(text: String, now: YiceTimestamp, tz: String) {
         self.text = text
         self.now = now
         self.tz = tz
     }
+
+    public init(text: String, now: Date, tz: String) {
+        self.text = text
+        self.now = YiceTimestamp(date: now)
+        self.tz = tz
+    }
 }
 
-public struct QuickInputRRule: Codable, Hashable, Sendable {
-    public var freq: String
-    public var interval: Int?
-    public var byday: [String]?
-    public var count: Int?
-    public var until: Int64?
-}
-
+/// 文档 §7.2 候选形状：`{type, confidence, fields, missing, remaining_text}`。
 public struct QuickInputCandidate: Codable, Hashable, Sendable {
     public var type: YiceItemType?
-    public var title: String?
-    public var date: String?
-    public var time: String?
-    public var dateTime: Int64?
-    public var allDay: Bool?
-    public var tz: String?
-    public var rrule: QuickInputRRule?
-    public var amountMinor: Int64?
-    public var currency: String?
-    public var direction: String?
+    public var confidence: Double?
     public var fields: JSONValue?
     public var missing: [String]?
-    public var confidence: Double?
+    public var remainingText: String?
 
     private enum CodingKeys: String, CodingKey {
-        case type, title, date, time, tz, rrule, currency, direction, fields, missing, confidence
-        case dateTime = "date_time"
-        case allDay = "all_day"
-        case amountMinor = "amount_minor"
+        case type, confidence, fields, missing
+        case remainingText = "remaining_text"
+    }
+
+    public init(
+        type: YiceItemType? = nil,
+        confidence: Double? = nil,
+        fields: JSONValue? = nil,
+        missing: [String]? = nil,
+        remainingText: String? = nil
+    ) {
+        self.type = type
+        self.confidence = confidence
+        self.fields = fields
+        self.missing = missing
+        self.remainingText = remainingText
     }
 }
 
 public struct QuickInputParseResponse: Codable, Hashable, Sendable {
     public var candidates: [QuickInputCandidate]
-    public var missing: [String]
-    public var confidence: Double
     public var parserVersion: String
 
     private enum CodingKeys: String, CodingKey {
-        case candidates, missing, confidence
+        case candidates
         case parserVersion = "parser_version"
+    }
+
+    public init(candidates: [QuickInputCandidate], parserVersion: String) {
+        self.candidates = candidates
+        self.parserVersion = parserVersion
     }
 }
 
-// MARK: - 导出（§11.2）
+// MARK: - 导出（§9.1）
 
 public enum YiceExportKind: String, CaseIterable, Hashable, Sendable {
     case json

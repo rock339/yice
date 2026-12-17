@@ -30,6 +30,8 @@ public struct YiceServiceConfig: Codable, Hashable, Sendable {
     public var sessionToken: String?
     /// 个人 API token（`yice_pat_` 前缀，read/write 范围）；与 session 二选一。
     public var apiToken: String?
+    /// Cookie 会话写操作所需的 `X-CSRF-Token`（登录 / me 响应返回）。
+    public var csrfToken: String?
     public var clientKind: YiceClientKind
     public var deviceName: String?
 
@@ -37,12 +39,14 @@ public struct YiceServiceConfig: Codable, Hashable, Sendable {
         serverURL: URL? = nil,
         sessionToken: String? = nil,
         apiToken: String? = nil,
+        csrfToken: String? = nil,
         clientKind: YiceClientKind = .current,
         deviceName: String? = nil
     ) {
         self.serverURL = serverURL
         self.sessionToken = sessionToken
         self.apiToken = apiToken
+        self.csrfToken = csrfToken
         self.clientKind = clientKind
         self.deviceName = deviceName
     }
@@ -84,31 +88,52 @@ public struct YiceServiceConfig: Codable, Hashable, Sendable {
 
 // MARK: - 错误与业务码
 
-/// 文档 4.1 列出的业务错误码；4.2 使用 `resync_required` 表示游标过期需重建。
+/// 文档 §1 列出的全部业务错误码。
 public enum YiceErrorCode: String, Codable, Hashable, Sendable, CaseIterable {
+    case invalidRequest = "invalid_request"
+    case invalidJSON = "invalid_json"
+    case unsupportedRecurrence = "unsupported_recurrence"
+    case invalidSetupToken = "invalid_setup_token"
+    case invalidToken = "invalid_token"
+    case invalidPassword = "invalid_password"
+    case idempotencyKeyRequired = "idempotency_key_required"
+    case ifMatchRequired = "if_match_required"
+    case usernameMismatch = "username_mismatch"
+    case invalidCredentials = "invalid_credentials"
+    case unauthorized = "unauthorized"
+    case sessionRevoked = "session_revoked"
+    case setupRequired = "setup_required"
+    case accountDisabled = "account_disabled"
+    case forbidden = "forbidden"
+    case csrfFailed = "csrf_failed"
+    case notFound = "not_found"
     case versionConflict = "version_conflict"
     case diaryDateTaken = "diary_date_taken"
     case occurrenceAlreadySettled = "occurrence_already_settled"
     case cursorExpired = "cursor_expired"
-    case unsupportedRecurrence = "unsupported_recurrence"
-    case setupRequired = "setup_required"
-    case sessionRevoked = "session_revoked"
-    case accountDisabled = "account_disabled"
-    case resyncRequired = "resync_required"
+    case alreadyInitialized = "already_initialized"
+    case conflict = "conflict"
+    case emailTaken = "email_taken"
+    case idempotencyConflict = "idempotency_conflict"
+    case accountLocked = "account_locked"
+    case rateLimited = "rate_limited"
+    case internalError = "internal_error"
 }
 
 public enum YiceAPIError: Error, LocalizedError, Equatable {
     case notConfigured
     case invalidURL(String)
     case unauthorized(code: String?, message: String)
+    case forbidden(code: String?, message: String)
+    case csrfFailed(message: String)
     case setupRequired
     case sessionRevoked
     case accountDisabled
     case versionConflict(current: JSONValue?, message: String)
     case diaryDateTaken
     case occurrenceAlreadySettled
-    case cursorExpired
-    case resyncRequired
+    /// 文档 §6.1 / §13.5：`409 cursor_expired`，`details.resync_required=true` 引导 `/sync/bootstrap`。
+    case cursorExpired(resyncRequired: Bool)
     case unsupportedRecurrence
     case business(code: String, message: String)
     case http(status: Int, code: String?, message: String)
@@ -124,6 +149,10 @@ public enum YiceAPIError: Error, LocalizedError, Equatable {
         case .invalidURL(let value): return "无效地址：\(value)"
         case .unauthorized(let code, let message):
             return "登录已失效" + (code.map { "（\($0)）" } ?? "") + "：\(message)"
+        case .forbidden(let code, let message):
+            return "无权访问" + (code.map { "（\($0)）" } ?? "") + "：\(message)"
+        case .csrfFailed(let message):
+            return "CSRF 校验失败：\(message)"
         case .setupRequired: return "实例尚未初始化，请先在管理后台完成 setup"
         case .sessionRevoked: return "会话已被吊销，请重新登录"
         case .accountDisabled: return "账号已停用"
@@ -131,8 +160,8 @@ public enum YiceAPIError: Error, LocalizedError, Equatable {
             return "版本冲突：\(message)" + (current == nil ? "" : "（已返回服务端当前版本）")
         case .diaryDateTaken: return "该日期已有日记"
         case .occurrenceAlreadySettled: return "该期订阅已结算"
-        case .cursorExpired: return "同步游标已过期，需要重新 bootstrap"
-        case .resyncRequired: return "需要重新同步（resync_required）"
+        case .cursorExpired(let resyncRequired):
+            return resyncRequired ? "同步游标已过期，需要重新 bootstrap" : "同步游标已过期"
         case .unsupportedRecurrence: return "不支持的重复规则"
         case .business(let code, let message): return "\(code)：\(message)"
         case .http(let status, let code, let message):
@@ -146,7 +175,7 @@ public enum YiceAPIError: Error, LocalizedError, Equatable {
 
     public var isResyncRequired: Bool {
         switch self {
-        case .cursorExpired, .resyncRequired: return true
+        case .cursorExpired(let resyncRequired): return resyncRequired
         default: return false
         }
     }
@@ -227,21 +256,21 @@ public enum YiceAggregateBoundary {
         YiceServerBoundary(
             id: "server-auth",
             area: "账户与会话",
-            contract: "GET /api/v1/setup/status · POST /api/v1/setup · POST /api/v1/auth/login|logout|change-password|forgot-password|reset-password · GET/DELETE /api/v1/me/sessions/* · GET/POST/DELETE /api/v1/me/tokens/*",
+            contract: "GET /api/v1/setup/status · POST /api/v1/setup · POST /api/v1/auth/login|logout · POST /api/v1/auth/password · POST /api/v1/auth/password/forgot|reset · GET/DELETE /api/v1/me/sessions/* · POST /api/v1/me/sessions/revoke-others · GET/POST/DELETE /api/v1/me/tokens/*",
             note: "文档 §4.1/§6 只固定 `/setup`、`/auth/*`、`/me/sessions/*`、`/me/tokens/*` 前缀；客户端按 REST 语义调用下列子路径，服务端落地时需与客户端同一版本对齐。令牌存 Keychain 的强化待接入。",
             docSection: "§6.3 · §6.5"
         ),
         YiceServerBoundary(
             id: "server-sync",
             area: "同步（墓碑 + 增量 + 批量 + 游标）",
-            contract: "POST /api/v1/sync/push（Idempotency-Key，逐条 applied/conflict/rejected）· GET /api/v1/sync/pull?cursor&limit · GET /api/v1/sync/bootstrap",
+            contract: "POST /api/v1/sync/push（Idempotency-Key，逐条 applied/conflict/rejected）· GET /api/v1/sync/pull?cursor&limit（cursor/next_cursor/has_more）· GET /api/v1/sync/bootstrap（entities）",
             note: "单一 yice 后端契约，覆盖六种记录（待办/备忘/日记/日程/账目/订阅）及字典、重复规则/例外、按次完成、提醒、附件等同步实体；游标为 yice_change_log.seq；冲突不静默覆盖。",
             docSection: "§4.2 · §4.4"
         ),
         YiceServerBoundary(
             id: "server-reminders",
             area: "提醒与通知通道",
-            contract: "GET/POST /api/v1/me/reminders · PATCH/DELETE /api/v1/me/reminders/{id} · GET/PATCH /api/v1/me/reminders/settings · GET/POST /api/v1/me/notification-channels · PATCH/DELETE /api/v1/me/notification-channels/{id} · POST /api/v1/me/notification-channels/{id}/test",
+            contract: "GET/POST /api/v1/me/reminders · GET/PUT/DELETE /api/v1/me/reminders/{id} · GET /api/v1/me/notification-channels · PUT /api/v1/me/notification-channels/settings · POST /api/v1/me/notification-channels/bark · PUT/DELETE /api/v1/me/notification-channels/bark/{id} · POST /api/v1/me/notification-channels/bark/{id}/test",
             note: "提醒定义随 `/sync/*` 同步；调度任务与投递记录是服务端运行态，不进入同步流。文档只固定 `/me/reminders/*`、`/me/notification-channels/*` 前缀。",
             docSection: "§4.1 · §7"
         ),
@@ -300,42 +329,46 @@ public struct URLSessionTransport: HTTPTransport {
     }
 }
 
+/// 文档 §1 统一错误体：`{"error":{"code","message","details":{...},"request_id"}}`。
 struct YiceErrorEnvelope: Decodable {
-    struct Detail: Decodable {
-        var code: String?
-        var message: String?
+    struct Details: Decodable {
         var current: JSONValue?
+        var resyncRequired: Bool?
+        var bootstrap: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case current, bootstrap
+            case resyncRequired = "resync_required"
+        }
     }
 
-    var code: String?
-    var message: String?
-    var current: JSONValue?
-    var nested: Detail?
+    struct Body: Decodable {
+        var code: String?
+        var message: String?
+        var details: Details?
+        var requestID: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case code, message, details
+            case requestID = "request_id"
+        }
+    }
+
+    var error: Body?
 
     private enum CodingKeys: String, CodingKey {
-        case code, message, current, error
+        case error
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        nested = try? container.decode(Detail.self, forKey: .error)
-        let errorString = try? container.decode(String.self, forKey: .error)
-        code = (try? container.decodeIfPresent(String.self, forKey: .code)) ?? nested?.code
-        message = (try? container.decodeIfPresent(String.self, forKey: .message)) ?? nested?.message ?? errorString
-        current = (try? container.decodeIfPresent(JSONValue.self, forKey: .current)) ?? nested?.current
+        error = try? container.decodeIfPresent(Body.self, forKey: .error)
     }
 
-    var resolvedCode: String? {
-        code ?? nested?.code
-    }
-
-    var resolvedMessage: String? {
-        message ?? nested?.message
-    }
-
-    var resolvedCurrent: JSONValue? {
-        current ?? nested?.current
-    }
+    var resolvedCode: String? { error?.code }
+    var resolvedMessage: String? { error?.message }
+    var resolvedCurrent: JSONValue? { error?.details?.current }
+    var resolvedResyncRequired: Bool? { error?.details?.resyncRequired }
 }
 
 /// 薄 HTTP 客户端：负责 `/api/v1` 基址、Bearer 鉴权、幂等键、错误码映射。
@@ -383,6 +416,9 @@ struct APIClient: Sendable {
         if let token, !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
+        if method != "GET", let csrfToken = config.csrfToken, !csrfToken.isEmpty {
+            request.setValue(csrfToken, forHTTPHeaderField: "X-CSRF-Token")
+        }
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
@@ -402,6 +438,7 @@ struct APIClient: Sendable {
         let code = envelope?.resolvedCode
         let message = envelope?.resolvedMessage ?? "HTTP \(status)"
         let current = envelope?.resolvedCurrent
+        let resyncRequired = envelope?.resolvedResyncRequired ?? true
 
         if let code {
             switch code {
@@ -417,23 +454,40 @@ struct APIClient: Sendable {
                 return .occurrenceAlreadySettled
             case YiceErrorCode.unsupportedRecurrence.rawValue:
                 return .unsupportedRecurrence
-            case YiceErrorCode.resyncRequired.rawValue:
-                return .resyncRequired
             case YiceErrorCode.cursorExpired.rawValue:
-                return .cursorExpired
+                return .cursorExpired(resyncRequired: resyncRequired)
             case YiceErrorCode.versionConflict.rawValue:
                 return .versionConflict(current: current, message: message)
+            case YiceErrorCode.forbidden.rawValue:
+                return .forbidden(code: code, message: message)
+            case YiceErrorCode.csrfFailed.rawValue:
+                return .csrfFailed(message: message)
             default:
                 break
             }
         }
-        if status == 401 || status == 403 {
+        switch status {
+        case 401:
             return .unauthorized(code: code, message: message)
+        case 403:
+            if code == YiceErrorCode.forbidden.rawValue {
+                return .forbidden(code: code, message: message)
+            }
+            if code == YiceErrorCode.csrfFailed.rawValue {
+                return .csrfFailed(message: message)
+            }
+            return .forbidden(code: code, message: message)
+        case 409:
+            if let code {
+                return .business(code: code, message: message)
+            }
+            return .http(status: status, code: code, message: message)
+        default:
+            if let code, YiceErrorCode(rawValue: code) != nil {
+                return .business(code: code, message: message)
+            }
+            return .http(status: status, code: code, message: message)
         }
-        if status == 409, let code {
-            return .business(code: code, message: message)
-        }
-        return .http(status: status, code: code, message: message)
     }
 
     func get<T: Decodable>(
@@ -508,6 +562,27 @@ struct APIClient: Sendable {
         }
         let request = try makeRequest(path: path, method: "POST", body: payload, headers: allHeaders, tokenOverride: tokenOverride)
         _ = try await send(request)
+    }
+
+    func put<Body: Encodable, T: Decodable>(
+        _ type: T.Type,
+        path: String,
+        body: Body,
+        headers: [String: String] = [:]
+    ) async throws -> T {
+        let payload: Data
+        do {
+            payload = try encoder.encode(body)
+        } catch {
+            throw YiceAPIError.decoding("请求体编码失败：\(error)")
+        }
+        let request = try makeRequest(path: path, method: "PUT", body: payload, headers: headers)
+        let (data, _) = try await send(request)
+        do {
+            return try decoder.decode(T.self, from: data)
+        } catch {
+            throw YiceAPIError.decoding(String(describing: error))
+        }
     }
 
     func patch<Body: Encodable, T: Decodable>(

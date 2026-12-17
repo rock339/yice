@@ -30,10 +30,13 @@ public struct YiceAPIClient: Sendable {
 
     /// `POST /api/v1/setup`：一次性 setup token 初始化 owner 并创建会话。
     public func setup(_ request: YiceSetupRequest) async throws -> YiceAuthSessionResponse {
-        try await client.post(
+        var body = request
+        if body.clientKind == nil { body.clientKind = config.clientKind }
+        if body.deviceName == nil { body.deviceName = config.deviceName }
+        return try await client.post(
             YiceAuthSessionResponse.self,
             path: "/setup",
-            body: request,
+            body: body,
             tokenOverride: ""
         )
     }
@@ -42,8 +45,7 @@ public struct YiceAPIClient: Sendable {
     public func login(
         identifier: String,
         password: String,
-        deviceName: String? = nil,
-        userAgent: String? = nil
+        deviceName: String? = nil
     ) async throws -> YiceAuthSessionResponse {
         let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
         let request: YiceLoginRequest
@@ -53,8 +55,7 @@ public struct YiceAPIClient: Sendable {
                 email: trimmed,
                 password: password,
                 clientKind: config.clientKind,
-                deviceName: deviceName ?? config.deviceName,
-                userAgent: userAgent
+                deviceName: deviceName ?? config.deviceName
             )
         } else {
             request = YiceLoginRequest(
@@ -62,8 +63,7 @@ public struct YiceAPIClient: Sendable {
                 email: nil,
                 password: password,
                 clientKind: config.clientKind,
-                deviceName: deviceName ?? config.deviceName,
-                userAgent: userAgent
+                deviceName: deviceName ?? config.deviceName
             )
         }
         return try await client.post(
@@ -79,38 +79,42 @@ public struct YiceAPIClient: Sendable {
         try await client.postNoContent(path: "/auth/logout", body: EmptyBody())
     }
 
-    /// `POST /api/v1/auth/change-password`：成功后轮换当前会话令牌（返回新 token）。
+    /// `POST /api/v1/auth/password`：成功后轮换当前会话令牌（返回新 token）。
     public func changePassword(currentPassword: String, newPassword: String) async throws -> YiceAuthSessionResponse {
         try await client.post(
             YiceAuthSessionResponse.self,
-            path: "/auth/change-password",
+            path: "/auth/password",
             body: YiceChangePasswordRequest(currentPassword: currentPassword, newPassword: newPassword)
         )
     }
 
-    /// `POST /api/v1/auth/forgot-password`：无论账号是否存在都返回同样受理结果。
+    /// `POST /api/v1/auth/password/forgot`：无论账号是否存在都返回同样受理结果。
     public func requestPasswordReset(email: String) async throws {
         try await client.postNoContent(
-            path: "/auth/forgot-password",
+            path: "/auth/password/forgot",
             body: YiceForgotPasswordRequest(email: email),
             tokenOverride: ""
         )
     }
 
-    /// `POST /api/v1/auth/reset-password`：重置成功后服务端吊销全部会话与 API token。
+    /// `POST /api/v1/auth/password/reset`：重置成功后服务端吊销全部会话与 API token。
     public func resetPassword(token: String, newPassword: String) async throws {
         try await client.postNoContent(
-            path: "/auth/reset-password",
+            path: "/auth/password/reset",
             body: YiceResetPasswordRequest(token: token, newPassword: newPassword),
             tokenOverride: ""
         )
     }
 
-    // MARK: - 会话与 API token（§6.3 / §6.5）
+    // MARK: - 会话与 API token（§2.2 / §2.4）
 
-    /// `GET /api/v1/me/sessions`（游标分页）。
+    /// `GET /api/v1/me/sessions`（`{"sessions":[...],"total","limit","offset"}`）。
     public func sessions() async throws -> [YiceSessionDTO] {
-        try await fetchAllPages(YiceSessionDTO.self, path: "/me/sessions")
+        let response: YiceCollection<YiceSessionDTO> = try await client.get(
+            YiceCollection<YiceSessionDTO>.self,
+            path: "/me/sessions"
+        )
+        return response.items
     }
 
     /// `DELETE /api/v1/me/sessions/{id}`
@@ -118,27 +122,31 @@ public struct YiceAPIClient: Sendable {
         try await client.delete(path: "/me/sessions/\(escape(id))")
     }
 
-    /// `DELETE /api/v1/me/sessions/others`：退出其他设备。
+    /// `POST /api/v1/me/sessions/revoke-others`：退出其他设备。
     public func revokeOtherSessions() async throws {
-        try await client.delete(path: "/me/sessions/others")
+        try await client.postNoContent(path: "/me/sessions/revoke-others", body: EmptyBody())
     }
 
-    /// `GET /api/v1/me/tokens`
+    /// `GET /api/v1/me/tokens`（`{"tokens":[...],"total","limit","offset"}`）。
     public func apiTokens() async throws -> [YiceAPITokenDTO] {
-        try await fetchAllPages(YiceAPITokenDTO.self, path: "/me/tokens")
+        let response: YiceCollection<YiceAPITokenDTO> = try await client.get(
+            YiceCollection<YiceAPITokenDTO>.self,
+            path: "/me/tokens"
+        )
+        return response.items
     }
 
     /// `POST /api/v1/me/tokens`：明文只在创建响应出现一次；创建要求 `Idempotency-Key`。
     public func createAPIToken(
         name: String,
-        scopes: [String] = ["read"],
-        expiresAt: Int64? = nil,
+        scopes: String = "write",
+        expiresInDays: Int = 90,
         idempotencyKey: String = UUID().uuidString.lowercased()
     ) async throws -> YiceCreateAPITokenResponse {
         try await client.post(
             YiceCreateAPITokenResponse.self,
             path: "/me/tokens",
-            body: YiceCreateAPITokenRequest(name: name, scopes: scopes, expiresAt: expiresAt),
+            body: YiceCreateAPITokenRequest(name: name, scopes: scopes, expiresInDays: expiresInDays),
             idempotencyKey: idempotencyKey
         )
     }
@@ -180,9 +188,13 @@ public struct YiceAPIClient: Sendable {
 
     // MARK: - 提醒与通知通道（§7）
 
-    /// `GET /api/v1/me/reminders`
+    /// `GET /api/v1/me/reminders`（`{"reminders":[...],"total","limit","offset"}`）。
     public func reminders() async throws -> [SyncReminderData] {
-        try await fetchAllPages(SyncReminderData.self, path: "/me/reminders")
+        let response: YiceCollection<SyncReminderData> = try await client.get(
+            YiceCollection<SyncReminderData>.self,
+            path: "/me/reminders"
+        )
+        return response.items
     }
 
     /// `POST /api/v1/me/reminders`
@@ -198,21 +210,17 @@ public struct YiceAPIClient: Sendable {
         )
     }
 
-    /// `PATCH /api/v1/me/reminders/{id}`，携带 `If-Match: rev`（§4.4）。
+    /// `PUT /api/v1/me/reminders/{id}`，必须携带 `If-Match: rev`（§8.1）。
     public func updateReminder(
         id: String,
         request: YiceReminderUpdateRequest,
-        ifMatchRev: Int64?
+        ifMatchRev: Int64
     ) async throws -> SyncReminderData {
-        var headers: [String: String] = [:]
-        if let ifMatchRev {
-            headers["If-Match"] = "\"\(ifMatchRev)\""
-        }
-        return try await client.patch(
+        try await client.put(
             SyncReminderData.self,
             path: "/me/reminders/\(escape(id))",
             body: request,
-            headers: headers
+            headers: ["If-Match": "\"\(ifMatchRev)\""]
         )
     }
 
@@ -226,59 +234,67 @@ public struct YiceAPIClient: Sendable {
     }
 
     /// 静默时段、默认通道、通知邮箱、时区等（`yice_user_settings` 通知相关字段）。
-    /// 文档只固定 `/me/reminders/*` 前缀，这里使用 `/me/reminders/settings`。
+    /// 文档 §8.3：从 `GET /api/v1/me/notification-channels` 的 `user_settings` 读取。
     public func notificationSettings() async throws -> YiceNotificationSettings {
-        try await client.get(YiceNotificationSettings.self, path: "/me/reminders/settings")
+        let response: YiceNotificationChannelsResponse = try await client.get(
+            YiceNotificationChannelsResponse.self,
+            path: "/me/notification-channels"
+        )
+        return response.userSettings ?? YiceNotificationSettings()
     }
 
-    /// `PATCH /api/v1/me/reminders/settings`
+    /// `PUT /api/v1/me/notification-channels/settings`
     public func updateNotificationSettings(_ patch: YiceNotificationSettings) async throws -> YiceNotificationSettings {
-        try await client.patch(
+        try await client.put(
             YiceNotificationSettings.self,
-            path: "/me/reminders/settings",
+            path: "/me/notification-channels/settings",
             body: patch
         )
     }
 
-    /// `GET /api/v1/me/notification-channels`：Bark 设备列表（SMTP 在管理后台配置）。
+    /// `GET /api/v1/me/notification-channels`：返回 Bark 设备列表（SMTP/用户设置在同响应的其它字段）。
     public func notificationChannels() async throws -> [YiceBarkDeviceDTO] {
-        try await fetchAllPages(YiceBarkDeviceDTO.self, path: "/me/notification-channels")
+        let response: YiceNotificationChannelsResponse = try await client.get(
+            YiceNotificationChannelsResponse.self,
+            path: "/me/notification-channels"
+        )
+        return response.barkDevices
     }
 
-    /// `POST /api/v1/me/notification-channels`
+    /// `POST /api/v1/me/notification-channels/bark`
     public func createBarkDevice(
         _ request: YiceBarkDeviceCreateRequest,
         idempotencyKey: String = UUID().uuidString.lowercased()
     ) async throws -> YiceBarkDeviceDTO {
         try await client.post(
             YiceBarkDeviceDTO.self,
-            path: "/me/notification-channels",
+            path: "/me/notification-channels/bark",
             body: request,
             idempotencyKey: idempotencyKey
         )
     }
 
-    /// `PATCH /api/v1/me/notification-channels/{id}`
+    /// `PUT /api/v1/me/notification-channels/bark/{id}`
     public func updateBarkDevice(
         id: String,
         request: YiceBarkDeviceUpdateRequest
     ) async throws -> YiceBarkDeviceDTO {
-        try await client.patch(
+        try await client.put(
             YiceBarkDeviceDTO.self,
-            path: "/me/notification-channels/\(escape(id))",
+            path: "/me/notification-channels/bark/\(escape(id))",
             body: request
         )
     }
 
-    /// `DELETE /api/v1/me/notification-channels/{id}`
+    /// `DELETE /api/v1/me/notification-channels/bark/{id}`
     public func deleteBarkDevice(id: String) async throws {
-        try await client.delete(path: "/me/notification-channels/\(escape(id))")
+        try await client.delete(path: "/me/notification-channels/bark/\(escape(id))")
     }
 
-    /// `POST /api/v1/me/notification-channels/{id}/test`：发送测试通知，错误写 last_error_code，不回显密钥。
+    /// `POST /api/v1/me/notification-channels/bark/{id}/test`：发送测试通知，错误写 last_error_code，不回显密钥。
     public func testBarkDevice(id: String) async throws {
         try await client.postNoContent(
-            path: "/me/notification-channels/\(escape(id))/test",
+            path: "/me/notification-channels/bark/\(escape(id))/test",
             body: EmptyBody()
         )
     }
@@ -344,27 +360,6 @@ public struct YiceAPIClient: Sendable {
     }
 
     // MARK: - 私有
-
-    private func fetchAllPages<T: Decodable & Sendable>(_ type: T.Type, path: String) async throws -> [T] {
-        var results: [T] = []
-        var cursor: String?
-        var page = 0
-        repeat {
-            var query: [URLQueryItem] = []
-            if let cursor, !cursor.isEmpty {
-                query.append(URLQueryItem(name: "cursor", value: cursor))
-            }
-            let response: YicePage<T> = try await client.get(YicePage<T>.self, path: path, query: query)
-            results.append(contentsOf: response.data)
-            page += 1
-            if let meta = response.meta, meta.hasMore, !meta.nextCursor.isEmpty, page < 20 {
-                cursor = meta.nextCursor
-            } else {
-                cursor = nil
-            }
-        } while cursor != nil
-        return results
-    }
 
     private func escape(_ value: String) -> String {
         value.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? value

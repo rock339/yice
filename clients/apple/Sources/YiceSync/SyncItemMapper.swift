@@ -8,15 +8,17 @@ enum SyncItemMapper {
 
     static func toItemData(entry: Entry, calendar: Calendar = YiceCalendar.calendar) -> SyncItemData {
         let rawID = EntryID(string: entry.id)?.rawValue ?? entry.id
-        let createdAt = millis(entry.createdAt)
-        let updatedAt = millis(entry.updatedAt)
-        let deletedAt = entry.deletedAt.map { millis($0) }
+        let createdAt = YiceTimestamp(date: entry.createdAt)
+        let updatedAt = YiceTimestamp(date: entry.updatedAt)
+        let deletedAt = entry.deletedAt.map { YiceTimestamp(date: $0) }
         let tz = calendar.timeZone.identifier
-        let base = SyncItemData(
+        var item = SyncItemData(
             id: rawID,
             type: itemType(for: entry),
             title: entry.title,
             bodyMd: "",
+            // Entry.tags 保存展示名，服务端 tag_ids 需要标签 UUID；客户端暂无标签 ID 映射，保持 nil 避免误传。
+            tagIDs: nil,
             createdAt: createdAt,
             updatedAt: updatedAt,
             deletedAt: deletedAt,
@@ -25,68 +27,55 @@ enum SyncItemMapper {
 
         switch entry.payload {
         case .todo(let payload):
-            var item = base
             item.bodyMd = payload.notes
             let isDateOnly = entry.isAllDay || payload.dueDate.map { isMidnight($0, calendar: calendar) } == true
             let due = payload.dueDate
-            let todo = SyncTodoData(
-                listID: payload.listID,
-                status: entry.isCompleted ? "done" : "open",
-                dueDate: isDateOnly ? due.map { DayKey(date: $0, calendar: calendar).isoString } : nil,
-                dueAt: isDateOnly ? nil : due.map { millis($0) },
-                dueTZ: tz,
-                priority: entry.isImportant ? 1 : 0,
-                completedAt: payload.completedAt.map { millis($0) } ?? (entry.isCompleted ? updatedAt : nil),
-                recurrence: payload.recurrence.map { mapRecurrence($0, itemID: rawID, tz: tz) }
-            )
-            item.todo = todo
-            item.recurrence = todo.recurrence
+            item.listID = payload.listID
+            item.status = entry.isCompleted ? "done" : "open"
+            item.dueDate = isDateOnly ? due.map { DayKey(date: $0, calendar: calendar).isoString } : nil
+            item.dueAt = isDateOnly ? nil : due.map { YiceTimestamp(date: $0) }
+            item.dueTZ = tz
+            item.priority = entry.isImportant ? 1 : 0
+            item.completedAt = payload.completedAt.map { YiceTimestamp(date: $0) }
+                ?? (entry.isCompleted ? updatedAt : nil)
+            item.recurrence = payload.recurrence.map { mapRecurrence($0, tz: tz) }
             return item
 
         case .memo(let payload):
-            var item = base
             item.bodyMd = payload.body
             if item.type == .diary {
                 let date = entry.timelineDate ?? entry.createdAt
-                item.diary = SyncDiaryData(diaryDate: DayKey(date: date, calendar: calendar).isoString)
+                item.diaryDate = DayKey(date: date, calendar: calendar).isoString
             }
             return item
 
         case .event(let payload):
-            var item = base
             item.bodyMd = payload.notes
-            let startsAt = millis(payload.start)
-            let endsAt = payload.end.map { millis($0) }
             let startDay = DayKey(date: payload.start, calendar: calendar)
             let endDay: DayKey? = payload.end.map { DayKey(date: $0, calendar: calendar) }
-            item.event = SyncEventData(
-                startsAt: payload.isAllDay ? nil : startsAt,
-                endsAt: payload.isAllDay ? nil : endsAt,
-                // end_date 为半开区间；界面侧按含尾日期展示。
-                startDate: payload.isAllDay ? startDay.isoString : nil,
-                endDate: payload.isAllDay ? (endDay ?? startDay.adding(days: 1, calendar: calendar)).isoString : nil,
-                allDay: payload.isAllDay,
-                tz: tz,
-                location: payload.location
-            )
+            item.startsAt = payload.isAllDay ? nil : YiceTimestamp(date: payload.start)
+            item.endsAt = payload.isAllDay ? nil : payload.end.map { YiceTimestamp(date: $0) }
+            // end_date 为半开区间；界面侧按含尾日期展示。
+            item.startDate = payload.isAllDay ? startDay.isoString : nil
+            item.endDate = payload.isAllDay ? (endDay ?? startDay.adding(days: 1, calendar: calendar)).isoString : nil
+            item.allDay = payload.isAllDay
+            item.tz = tz
+            item.location = payload.location
             return item
 
         case .ledger(let payload):
-            var item = base
             item.bodyMd = payload.note
-            item.ledgerEntry = SyncLedgerEntryData(
-                occurredDate: DayKey(date: payload.occurredOn, calendar: calendar).isoString,
-                direction: payload.kind.rawValue,
-                amountMinor: payload.amountMinor,
-                currency: payload.currencyCode,
-                accountID: payload.accountID,
-                categoryID: payload.categoryID,
-                voidedAt: payload.status == .voided ? updatedAt : nil
-            )
+            item.occurredDate = DayKey(date: payload.occurredOn, calendar: calendar).isoString
+            // 文档 §4.5 仅支持 expense / income；transfer 暂无对应服务端语义，按 expense 上报避免被拒。
+            item.direction = payload.kind == .income ? "income" : "expense"
+            item.amountMinor = payload.amountMinor
+            item.currency = payload.currencyCode
+            item.accountID = payload.accountID
+            item.categoryID = payload.categoryID
+            item.voidedAt = payload.status == .voided ? updatedAt : nil
             return item
 
         case .subscription(let payload):
-            var item = base
             item.bodyMd = payload.note
             let freq = recurrenceFrequency(for: payload.cycle)
             let effective = DayKey(date: entry.timelineDate ?? entry.createdAt, calendar: calendar).isoString
@@ -103,11 +92,9 @@ enum SyncItemMapper {
                 monthEndPolicy: "clamp",
                 tz: tz
             )
-            item.subscription = SyncSubscriptionData(
-                status: payload.status.rawValue,
-                tz: tz,
-                terms: [term]
-            )
+            item.status = payload.status.rawValue
+            item.tz = tz
+            item.terms = [term]
             return item
         }
     }
@@ -116,9 +103,9 @@ enum SyncItemMapper {
 
     static func toEntry(item: SyncItemData, calendar: Calendar = YiceCalendar.calendar) -> Entry? {
         let entryID = Entry.makeID(service: .yice, rawID: item.id)
-        let createdAt = Date(timeIntervalSince1970: Double(item.createdAt) / 1000)
-        let updatedAt = Date(timeIntervalSince1970: Double(item.updatedAt) / 1000)
-        let deletedAt = item.deletedAt.map { Date(timeIntervalSince1970: Double($0) / 1000) }
+        let createdAt = item.createdAt.date
+        let updatedAt = item.updatedAt.date
+        let deletedAt = item.deletedAt?.date
         let common = Entry(
             id: entryID,
             kind: .memo,
@@ -138,29 +125,28 @@ enum SyncItemMapper {
 
         switch item.type {
         case .todo:
-            let payload = item.todo ?? SyncTodoData()
-            let due = payload.dueDate.flatMap { DayKey(isoString: $0)?.date(calendar: calendar) }
-                ?? payload.dueAt.map { Date(timeIntervalSince1970: Double($0) / 1000) }
-            let completedAt = payload.completedAt.map { Date(timeIntervalSince1970: Double($0) / 1000) }
-            let completed = (payload.status == "done" || payload.status == "completed") || completedAt != nil
+            let due = item.dueDate.flatMap { DayKey(isoString: $0)?.date(calendar: calendar) }
+                ?? item.dueAt?.date
+            let completedAt = item.completedAt?.date
+            let completed = (item.status == "done" || item.status == "completed") || completedAt != nil
             let todoPayload = TodoPayload(
-                listID: payload.listID,
+                listID: item.listID,
                 dueDate: due,
-                recurrence: (item.recurrence ?? payload.recurrence).map { mapRecurrenceReverse($0) },
+                recurrence: item.recurrence.map { mapRecurrenceReverse($0) },
                 notes: item.bodyMd,
                 completedAt: completedAt
             )
             var entry = common
             entry.kind = .todo
             entry.timelineDate = due ?? createdAt
-            entry.isAllDay = payload.dueAt == nil
+            entry.isAllDay = item.dueAt == nil
             entry.isCompleted = completed
-            entry.isImportant = (payload.priority ?? 0) > 0
+            entry.isImportant = (item.priority ?? 0) > 0
             entry.payload = .todo(todoPayload)
             return entry
 
         case .memo, .diary:
-            let diaryDate = item.diary.flatMap { DayKey(isoString: $0.diaryDate) }?.date(calendar: calendar)
+            let diaryDate = item.diaryDate.flatMap { DayKey(isoString: $0) }?.date(calendar: calendar)
             var entry = common
             entry.kind = .memo
             entry.timelineDate = diaryDate ?? createdAt
@@ -173,47 +159,40 @@ enum SyncItemMapper {
             return entry
 
         case .event:
-            let payload = item.event ?? SyncEventData()
-            let start = payload.startsAt.map { Date(timeIntervalSince1970: Double($0) / 1000) }
-                ?? payload.startDate.flatMap { DayKey(isoString: $0) }?.date(calendar: calendar)
+            let start = item.startsAt?.date
+                ?? item.startDate.flatMap { DayKey(isoString: $0) }?.date(calendar: calendar)
                 ?? createdAt
-            let end: Date? = payload.endsAt.map { Date(timeIntervalSince1970: Double($0) / 1000) }
-                ?? payload.endDate.flatMap { DayKey(isoString: $0) }?.date(calendar: calendar)
+            let end: Date? = item.endsAt?.date
+                ?? item.endDate.flatMap { DayKey(isoString: $0) }?.date(calendar: calendar)
             var entry = common
             entry.kind = .event
             entry.timelineDate = start
-            entry.endDate = payload.allDay == true ? nil : end
-            entry.isAllDay = payload.allDay ?? (payload.startsAt == nil)
+            entry.endDate = item.allDay == true ? nil : end
+            entry.isAllDay = item.allDay ?? (item.startsAt == nil)
             entry.payload = .event(EventPayload(
                 start: start,
-                end: payload.allDay == true ? nil : end,
-                isAllDay: payload.allDay ?? (payload.startsAt == nil),
-                location: payload.location,
+                end: item.allDay == true ? nil : end,
+                isAllDay: item.allDay ?? (item.startsAt == nil),
+                location: item.location,
                 notes: item.bodyMd
             ))
             return entry
 
         case .ledgerEntry:
-            let payload = item.ledgerEntry ?? SyncLedgerEntryData(
-                occurredDate: DayKey(date: createdAt, calendar: calendar).isoString,
-                direction: "expense",
-                amountMinor: 0,
-                currency: "CNY"
-            )
-            let occurred = DayKey(isoString: payload.occurredDate)?.date(calendar: calendar) ?? createdAt
+            let occurred = item.occurredDate.flatMap { DayKey(isoString: $0) }?.date(calendar: calendar) ?? createdAt
             let kind: TransactionKind
-            switch payload.direction {
+            switch item.direction {
             case "income": kind = .income
             case "transfer": kind = .transfer
             default: kind = .expense
             }
-            let status: TransactionStatus = payload.voidedAt == nil ? .posted : .voided
+            let status: TransactionStatus = item.voidedAt == nil ? .posted : .voided
             let ledger = LedgerPayload(
                 kind: kind,
-                amountMinor: payload.amountMinor,
-                currencyCode: payload.currency,
-                accountID: payload.accountID,
-                categoryID: payload.categoryID,
+                amountMinor: item.amountMinor ?? 0,
+                currencyCode: item.currency ?? "CNY",
+                accountID: item.accountID,
+                categoryID: item.categoryID,
                 payee: item.title,
                 note: item.bodyMd,
                 status: status,
@@ -228,11 +207,10 @@ enum SyncItemMapper {
             return entry
 
         case .subscription:
-            let payload = item.subscription ?? SyncSubscriptionData()
-            let latestTerm = payload.terms?.last
+            let latestTerm = item.currentTerm ?? item.terms?.last
             let cycle = BillingCycle(recurrenceFreq: latestTerm?.freq ?? "MONTHLY") ?? .month
             let status: SubscriptionStatus
-            switch payload.status {
+            switch item.status {
             case "paused": status = .paused
             case "cancelled", "canceled", "ended": status = .cancelled
             case "archived": status = .archived
@@ -269,29 +247,25 @@ enum SyncItemMapper {
         }
     }
 
-    private static func millis(_ date: Date) -> Int64 {
-        Int64((date.timeIntervalSince1970 * 1000).rounded())
-    }
-
     private static func isMidnight(_ date: Date, calendar: Calendar) -> Bool {
         let parts = calendar.dateComponents([.hour, .minute, .second], from: date)
         return (parts.hour ?? 0) == 0 && (parts.minute ?? 0) == 0 && (parts.second ?? 0) == 0
     }
 
-    private static func mapRecurrence(_ rule: TodoRecurrence, itemID: String, tz: String) -> SyncRecurrenceRuleData {
+    private static func mapRecurrence(_ rule: TodoRecurrence, tz: String) -> SyncRecurrenceRuleData {
         switch rule {
         case .preset(let preset):
             switch preset {
             case .daily:
-                return SyncRecurrenceRuleData(itemID: itemID, freq: "DAILY", interval: 1, tz: tz, invalidDatePolicy: "skip")
+                return SyncRecurrenceRuleData(freq: "DAILY", interval: 1, tz: tz, invalidDatePolicy: "skip")
             case .weekdays:
-                return SyncRecurrenceRuleData(itemID: itemID, freq: "WEEKLY", interval: 1, byday: ["MO", "TU", "WE", "TH", "FR"], tz: tz, invalidDatePolicy: "skip")
+                return SyncRecurrenceRuleData(freq: "WEEKLY", interval: 1, byday: ["MO", "TU", "WE", "TH", "FR"], tz: tz, invalidDatePolicy: "skip")
             case .weekly:
-                return SyncRecurrenceRuleData(itemID: itemID, freq: "WEEKLY", interval: 1, tz: tz, invalidDatePolicy: "skip")
+                return SyncRecurrenceRuleData(freq: "WEEKLY", interval: 1, tz: tz, invalidDatePolicy: "skip")
             case .monthly:
-                return SyncRecurrenceRuleData(itemID: itemID, freq: "MONTHLY", interval: 1, tz: tz, invalidDatePolicy: "skip")
+                return SyncRecurrenceRuleData(freq: "MONTHLY", interval: 1, tz: tz, invalidDatePolicy: "skip")
             case .yearly:
-                return SyncRecurrenceRuleData(itemID: itemID, freq: "YEARLY", interval: 1, tz: tz, invalidDatePolicy: "skip")
+                return SyncRecurrenceRuleData(freq: "YEARLY", interval: 1, tz: tz, invalidDatePolicy: "skip")
             }
         case .custom(let interval, let unit):
             let freq: String
@@ -301,7 +275,7 @@ enum SyncItemMapper {
             case .month: freq = "MONTHLY"
             case .year: freq = "YEARLY"
             }
-            return SyncRecurrenceRuleData(itemID: itemID, freq: freq, interval: max(1, interval), tz: tz, invalidDatePolicy: "skip")
+            return SyncRecurrenceRuleData(freq: freq, interval: max(1, interval), tz: tz, invalidDatePolicy: "skip")
         }
     }
 

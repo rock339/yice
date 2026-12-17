@@ -386,7 +386,7 @@ public final class AppModel: ObservableObject {
         let client = YiceAPIClient(config: config)
         let request = QuickInputParseRequest(
             text: text,
-            now: Int64((Date().timeIntervalSince1970 * 1000).rounded()),
+            now: Date(),
             tz: calendar.timeZone.identifier
         )
         return try? await client.parseQuickInput(request)
