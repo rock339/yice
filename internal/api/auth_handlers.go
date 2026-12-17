@@ -46,7 +46,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 			s.audit(r, nil, "setup.failed", "instance", "1", "failure", "invalid_setup_token", "")
 			writeError(w, r, http.StatusBadRequest, "invalid_setup_token", "setup token is invalid, used, or expired", nil)
 		case errors.Is(err, store.ErrInvalid):
-			writeError(w, r, http.StatusBadRequest, "invalid_request", err.Error(), nil)
+			writeStoreErr(w, r, err)
 		default:
 			writeStoreErr(w, r, err)
 		}
@@ -186,7 +186,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, store.ErrUnauthorized):
 			writeError(w, r, http.StatusBadRequest, "invalid_password", "current password is incorrect", nil)
 		case errors.Is(err, store.ErrInvalid):
-			writeError(w, r, http.StatusBadRequest, "invalid_password", err.Error(), nil)
+			writeError(w, r, http.StatusBadRequest, "invalid_password", storeInvalidMessage(err), map[string]any{"field": "new_password"})
 		default:
 			writeStoreErr(w, r, err)
 		}
@@ -256,7 +256,7 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, store.ErrUnauthorized):
 			writeError(w, r, http.StatusBadRequest, "invalid_token", "reset token is invalid, used, or expired", nil)
 		case errors.Is(err, store.ErrInvalid):
-			writeError(w, r, http.StatusBadRequest, "invalid_request", err.Error(), nil)
+			writeStoreErr(w, r, err)
 		default:
 			writeStoreErr(w, r, err)
 		}
@@ -339,7 +339,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	raw, tok, err := s.Store.CreateAPIToken(r.Context(), info.User.ID, req.Name, req.Scopes, req.ExpiresInDays)
 	if err != nil {
 		if errors.Is(err, store.ErrInvalid) {
-			writeError(w, r, http.StatusBadRequest, "invalid_request", err.Error(), nil)
+			writeStoreErr(w, r, err)
 			return
 		}
 		writeStoreErr(w, r, err)

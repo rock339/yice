@@ -174,11 +174,9 @@ func (s *Server) handleCompleteTodo(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		OccurrenceKey string `json:"occurrence_key"`
 	}
-	if r.ContentLength != 0 {
-		if err := decodeJSONBody(w, r, &req, 64<<10); err != nil {
-			handleDecodeError(w, r, err)
-			return
-		}
+	if err := decodeOptionalJSONBody(w, r, &req, 64<<10); err != nil {
+		handleDecodeError(w, r, err)
+		return
 	}
 	out, err := s.Store.CompleteTodo(r.Context(), info.User.ID, r.PathValue("id"), req.OccurrenceKey)
 	if err != nil {
@@ -867,7 +865,7 @@ func (s *Server) handleSubscriptionSummary(w http.ResponseWriter, r *http.Reques
 	if tz := r.URL.Query().Get("tz"); tz != "" {
 		l, err := time.LoadLocation(tz)
 		if err != nil {
-			writeError(w, r, http.StatusBadRequest, "invalid_request", "invalid tz", nil)
+			validationFailed(w, r, "tz", "invalid tz")
 			return
 		}
 		loc = l
@@ -876,12 +874,20 @@ func (s *Server) handleSubscriptionSummary(w http.ResponseWriter, r *http.Reques
 	if today == "" {
 		today = time.Now().In(loc).Format("2006-01-02")
 	} else if _, err := time.Parse("2006-01-02", today); err != nil {
-		writeError(w, r, http.StatusBadRequest, "invalid_request", "date must be YYYY-MM-DD", nil)
+		validationFailed(w, r, "date", "date must be YYYY-MM-DD")
 		return
 	}
 	to30 := addDays(today, 30)
 	for _, sub := range subs {
-		term := sub.CurrentTerm
+		var term *store.SubscriptionTerm
+		for i := range sub.Terms {
+			if sub.Terms[i].EffectiveFrom <= today {
+				term = &sub.Terms[i]
+			}
+		}
+		if term == nil && len(sub.Terms) > 0 {
+			term = &sub.Terms[0]
+		}
 		if term == nil {
 			continue
 		}

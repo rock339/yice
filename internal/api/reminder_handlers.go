@@ -210,12 +210,13 @@ func (s *Server) handleTestBarkDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(dev.DeviceKey) == "" {
-		writeError(w, r, http.StatusBadRequest, "invalid_request", "bark device key is missing", nil)
+		validationFailed(w, r, "device_key", "bark device key is missing")
 		return
 	}
 	ch := &reminder.BarkChannel{Store: s.Store}
 	if err := ch.SendTest(r.Context(), dev); err != nil {
-		writeError(w, r, http.StatusBadGateway, "bark_test_failed", err.Error(), nil)
+		s.Logger.Printf("request_id=%s method=%s path=%s bark_test_failed: %v", requestIDFrom(r), r.Method, r.URL.Path, err)
+		writeError(w, r, http.StatusBadGateway, "bark_test_failed", "Bark test failed; verify device key/server URL and server logs with request_id", map[string]any{"retryable": true})
 		return
 	}
 	s.audit(r, info, "bark.tested", "bark_device", dev.ID, "success", "", "")

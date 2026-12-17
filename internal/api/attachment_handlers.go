@@ -25,13 +25,13 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 	info := authFrom(r)
 	r.Body = http.MaxBytesReader(w, r.Body, store.MaxAttachmentBytes+1<<20)
 	if err := r.ParseMultipartForm(store.MaxAttachmentBytes + 1<<20); err != nil {
-		writeError(w, r, http.StatusBadRequest, "invalid_request", "multipart/form-data with item_id and file is required", nil)
+		validationFailed(w, r, "file", "multipart/form-data with item_id and file is required")
 		return
 	}
 	itemID := r.FormValue("item_id")
 	file, hdr, err := r.FormFile("file")
 	if err != nil {
-		writeError(w, r, http.StatusBadRequest, "invalid_request", "file field is required", nil)
+		validationFailed(w, r, "file", "file field is required")
 		return
 	}
 	defer file.Close()
@@ -77,7 +77,8 @@ func (s *Server) handleAttachmentFile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, http.StatusNotFound, "not_found", "attachment file missing", nil)
 			return
 		}
-		writeStoreErr(w, r, err)
+		s.Logger.Printf("request_id=%s method=%s path=%s attachment_read_failed: %v", requestIDFrom(r), r.Method, r.URL.Path, err)
+		writeError(w, r, http.StatusInternalServerError, "attachment_read_failed", "attachment file could not be read; check server storage and logs with request_id", map[string]any{"retryable": false})
 		return
 	}
 	defer f.Close()

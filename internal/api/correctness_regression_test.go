@@ -151,8 +151,8 @@ func TestBugSubscriptionSummaryOverflow(t *testing.T) {
 	}, idemHeaders("summary-huge-create"))
 	rawBody, _ := json.Marshal(body)
 	expectStatus(t, st, 400, rawBody)
-	if code, _ := errCode(t, body); code != "invalid_request" {
-		t.Fatalf("huge amount create code=%s", code)
+	if code, details := errCode(t, body); code != "validation_failed" || details["field"] == nil {
+		t.Fatalf("huge amount create code=%s details=%v", code, details)
 	}
 
 	// Legacy rows that bypassed validation must still aggregate without overflow.

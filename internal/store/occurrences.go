@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -643,10 +642,10 @@ func scanOccurrence(sc interface{ Scan(dest ...any) error }) (*Occurrence, error
 // layers: event, todo, subscription (default on), occurred (default off).
 func (s *Store) QueryOccurrences(ctx context.Context, ownerID string, fromMs, toMs int64, viewerTZ string, layers []string) ([]*Occurrence, error) {
 	if fromMs >= toMs {
-		return nil, fmt.Errorf("%w: from must be before to", ErrInvalid)
+		return nil, invalidField("from", "from must be before to")
 	}
 	if toMs-fromMs > 366*24*time.Hour.Milliseconds() {
-		return nil, fmt.Errorf("%w: query range must not exceed 1 year", ErrInvalid)
+		return nil, invalidField("to", "query range must not exceed 1 year")
 	}
 	if viewerTZ == "" {
 		viewerTZ = ownerTimezone(ctx, s.DB, ownerID)
@@ -665,7 +664,7 @@ func (s *Store) QueryOccurrences(ctx context.Context, ownerID string, fromMs, to
 			layerSet[strings.ToLower(strings.TrimSpace(l))] = true
 		case "":
 		default:
-			return nil, fmt.Errorf("%w: unknown layer %q", ErrInvalid, l)
+			return nil, invalidField("layers", "unknown layer %q", l)
 		}
 	}
 	if len(layerSet) == 0 {

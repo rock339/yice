@@ -7,6 +7,8 @@
 
 接口契约以 [`docs/api.md`](docs/api.md) 为准。
 
+优化前评估报告（代码构成、性能基线、Bug 与打磨清单）：[`docs/optimization-audit.md`](docs/optimization-audit.md)。
+
 ## 服务端
 
 要求 Go 1.25+。

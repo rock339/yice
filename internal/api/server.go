@@ -11,15 +11,18 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"yice/internal/auth"
 	"yice/internal/store"
+	"yice/internal/version"
 )
 
-const Version = "0.1.0"
+const Version = version.Version
 
 type SchedulerStatsFunc func() (time.Time, string, int)
 
@@ -133,14 +136,37 @@ func writeError(w http.ResponseWriter, r *http.Request, status int, code, messag
 	}})
 }
 
+func validationFailed(w http.ResponseWriter, r *http.Request, field, message string) {
+	details := map[string]any{}
+	if field != "" {
+		details["field"] = field
+	}
+	writeError(w, r, http.StatusBadRequest, "validation_failed", message, details)
+}
+
+func storeInvalidMessage(err error) string {
+	msg := err.Error()
+	if errors.Is(err, store.ErrInvalid) {
+		if trimmed := strings.TrimPrefix(msg, store.ErrInvalid.Error()+": "); trimmed != msg {
+			return trimmed
+		}
+	}
+	return msg
+}
+
 func writeStoreErr(w http.ResponseWriter, r *http.Request, err error) {
+	var ve *store.ValidationError
+	if errors.As(err, &ve) {
+		validationFailed(w, r, ve.Field, ve.Reason)
+		return
+	}
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, r, http.StatusNotFound, "not_found", "resource not found", nil)
 	case errors.Is(err, store.ErrUnsupportedRecurrence):
-		writeError(w, r, http.StatusBadRequest, "unsupported_recurrence", err.Error(), nil)
+		writeError(w, r, http.StatusBadRequest, "unsupported_recurrence", storeInvalidMessage(err), nil)
 	case errors.Is(err, store.ErrInvalid):
-		writeError(w, r, http.StatusBadRequest, "invalid_request", err.Error(), nil)
+		writeError(w, r, http.StatusBadRequest, "invalid_request", storeInvalidMessage(err), nil)
 	case errors.Is(err, store.ErrVersionConflict):
 		writeError(w, r, http.StatusConflict, "version_conflict", "If-Match rev is outdated", nil)
 	case errors.Is(err, store.ErrDiaryDateTaken):
@@ -160,20 +186,33 @@ func writeStoreErr(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, store.ErrAccountLocked):
 		writeError(w, r, http.StatusTooManyRequests, "account_locked", "too many failed attempts; try later", nil)
 	case errors.Is(err, store.ErrConflict):
-		writeError(w, r, http.StatusConflict, "conflict", err.Error(), nil)
+		writeError(w, r, http.StatusConflict, "conflict", storeInvalidMessage(err), nil)
 	case errors.Is(err, store.ErrUnauthorized):
 		writeError(w, r, http.StatusUnauthorized, "unauthorized", "authentication required", nil)
 	case errors.Is(err, store.ErrForbidden):
 		writeError(w, r, http.StatusForbidden, "forbidden", "forbidden", nil)
 	default:
 		reqID := requestIDFrom(r)
+		logger := loggerForRequest(r)
 		if store.IsBusyError(err) {
-			loggerForRequest(r).Printf("request_id=%s method=%s path=%s database busy: %v", reqID, r.Method, r.URL.Path, err)
-			writeError(w, r, http.StatusServiceUnavailable, "database_busy", "database is temporarily busy; please retry", map[string]any{"retryable": true})
+			logger.Printf("request_id=%s method=%s path=%s database_busy: %v", reqID, r.Method, r.URL.Path, err)
+			w.Header().Set("Retry-After", "1")
+			writeError(w, r, http.StatusServiceUnavailable, "database_busy", "database is temporarily busy; retry after a short delay", map[string]any{"retryable": true})
 			return
 		}
-		loggerForRequest(r).Printf("request_id=%s method=%s path=%s internal error: %v", reqID, r.Method, r.URL.Path, err)
-		writeError(w, r, http.StatusInternalServerError, "internal_error", "internal server error", nil)
+		if store.IsConstraintError(err) {
+			logger.Printf("request_id=%s method=%s path=%s constraint_violation: %v", reqID, r.Method, r.URL.Path, err)
+			writeError(w, r, http.StatusConflict, "conflict", "request conflicts with existing data", map[string]any{"retryable": false})
+			return
+		}
+		if store.IsStorageError(err) {
+			logger.Printf("request_id=%s method=%s path=%s database_unavailable: %v", reqID, r.Method, r.URL.Path, err)
+			w.Header().Set("Retry-After", "5")
+			writeError(w, r, http.StatusServiceUnavailable, "database_unavailable", "database storage error; retry later or check server logs with request_id", map[string]any{"retryable": true})
+			return
+		}
+		logger.Printf("request_id=%s method=%s path=%s internal_error: %v", reqID, r.Method, r.URL.Path, err)
+		writeError(w, r, http.StatusInternalServerError, "internal_error", "internal server error; quote request_id when reporting this issue", map[string]any{"retryable": false})
 	}
 }
 
@@ -190,6 +229,18 @@ func badRequest(msg string) *apiError {
 	return &apiError{status: http.StatusBadRequest, code: "invalid_request", message: msg}
 }
 
+func invalidFieldRequest(field, msg string) *apiError {
+	return &apiError{status: http.StatusBadRequest, code: "validation_failed", message: msg, details: map[string]any{"field": field}}
+}
+
+func jsonFieldName(field string) string {
+	field = strings.TrimPrefix(field, "ItemCommon.")
+	if field == "" {
+		return "body"
+	}
+	return field
+}
+
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
 	if limit <= 0 {
 		limit = 2 << 20
@@ -204,7 +255,55 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, limit int64
 		if errors.Is(err, io.EOF) {
 			return badRequest("request body is required")
 		}
-		return &apiError{status: http.StatusBadRequest, code: "invalid_json", message: "invalid JSON body: " + err.Error()}
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			field := jsonFieldName(typeErr.Field)
+			return &apiError{
+				status: http.StatusBadRequest, code: "invalid_json",
+				message: "invalid value for field " + field,
+				details: map[string]any{"field": field, "expected": typeErr.Type.String()},
+			}
+		}
+		var syntaxErr *json.SyntaxError
+		if errors.As(err, &syntaxErr) {
+			return &apiError{
+				status: http.StatusBadRequest, code: "invalid_json",
+				message: fmt.Sprintf("invalid JSON body at byte offset %d", syntaxErr.Offset),
+				details: map[string]any{"offset": syntaxErr.Offset},
+			}
+		}
+		return &apiError{status: http.StatusBadRequest, code: "invalid_json", message: "invalid JSON body"}
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return &apiError{status: http.StatusBadRequest, code: "invalid_json", message: "unexpected trailing data"}
+	}
+	return nil
+}
+
+// decodeOptionalJSONBody is like decodeJSONBody but treats an empty body
+// (including chunked requests with unknown Content-Length) as valid.
+func decodeOptionalJSONBody(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
+	if limit <= 0 {
+		limit = 2 << 20
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return &apiError{status: http.StatusRequestEntityTooLarge, code: "payload_too_large", message: "request body too large"}
+		}
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			field := jsonFieldName(typeErr.Field)
+			return &apiError{status: http.StatusBadRequest, code: "invalid_json", message: "invalid value for field " + field,
+				details: map[string]any{"field": field, "expected": typeErr.Type.String()}}
+		}
+		return &apiError{status: http.StatusBadRequest, code: "invalid_json", message: "invalid JSON body"}
 	}
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
@@ -219,7 +318,8 @@ func handleDecodeError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, r, ae.status, ae.code, ae.message, ae.details)
 		return
 	}
-	writeError(w, r, http.StatusBadRequest, "invalid_request", err.Error(), nil)
+	loggerForRequest(r).Printf("request_id=%s method=%s path=%s decode_error: %v", requestIDFrom(r), r.Method, r.URL.Path, err)
+	writeError(w, r, http.StatusBadRequest, "invalid_request", "invalid request", nil)
 }
 
 func (s *Server) Handler() http.Handler {
@@ -387,8 +487,8 @@ func (s *Server) globalMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		defer func() {
 			if p := recover(); p != nil {
-				s.Logger.Printf("panic handling %s %s: %v", r.Method, r.URL.Path, p)
-				writeError(w, r, http.StatusInternalServerError, "internal_error", "internal server error", nil)
+				s.Logger.Printf("request_id=%s method=%s path=%s panic: %v\n%s", reqID, r.Method, r.URL.Path, p, debug.Stack())
+				writeError(w, r, http.StatusInternalServerError, "internal_error", "internal server error; quote request_id when reporting this issue", map[string]any{"retryable": false})
 			}
 		}()
 		// All /api/v1/* endpoints except setup/status and setup require initialization.
@@ -396,7 +496,7 @@ func (s *Server) globalMiddleware(next http.Handler) http.Handler {
 			r.URL.Path != "/api/v1/setup/status" && r.URL.Path != "/api/v1/setup" {
 			initialized, err := s.Store.IsInitialized(r.Context())
 			if err != nil {
-				writeError(w, r, http.StatusInternalServerError, "internal_error", "internal server error", nil)
+				writeStoreErr(w, r, err)
 				return
 			}
 			if !initialized {
@@ -567,7 +667,7 @@ func (s *Server) audit(r *http.Request, info *AuthInfo, action, targetType, targ
 		}
 	}
 	if err := s.Store.AddAudit(r.Context(), e); err != nil {
-		s.Logger.Printf("audit write failed: %v", err)
+		s.Logger.Printf("request_id=%s method=%s path=%s audit write failed: %v", requestIDFrom(r), r.Method, r.URL.Path, err)
 	}
 }
 
@@ -604,7 +704,7 @@ func (s *Server) idempotent(next http.HandlerFunc) http.HandlerFunc {
 		for {
 			claim, err := s.Store.ClaimIdempotency(r.Context(), info.User.ID, key, route, hash, processingTTL)
 			if err != nil {
-				writeError(w, r, http.StatusInternalServerError, "internal_error", "idempotency claim failed", nil)
+				writeStoreErr(w, r, err)
 				return
 			}
 			if claim.RequestHashMismatch {
@@ -647,7 +747,7 @@ func (s *Server) idempotent(next http.HandlerFunc) http.HandlerFunc {
 		next(recw, r)
 		if recw.status >= 200 && recw.status < 300 {
 			if err := s.Store.CompleteIdempotency(r.Context(), info.User.ID, key, route, hash, recw.status, recw.buf.Bytes(), completedTTL); err != nil {
-				s.Logger.Printf("idempotency complete failed: %v", err)
+				s.Logger.Printf("request_id=%s idempotency complete failed: %v", requestIDFrom(r), err)
 				_ = s.Store.ReleaseIdempotency(context.Background(), info.User.ID, key, route, hash)
 			} else {
 				finished = true
@@ -734,7 +834,7 @@ func parseIfMatchRev(r *http.Request) (int64, error) {
 	raw = strings.Trim(raw, `"`)
 	var rev int64
 	if _, err := fmt.Sscanf(raw, "%d", &rev); err != nil || rev <= 0 {
-		return 0, badRequest("invalid If-Match rev")
+		return 0, invalidFieldRequest("If-Match", "invalid If-Match rev")
 	}
 	return rev, nil
 }
@@ -744,9 +844,9 @@ func queryInt(r *http.Request, key string, def int) (int, error) {
 	if v == "" {
 		return def, nil
 	}
-	var n int
-	if _, err := fmt.Sscanf(v, "%d", &n); err != nil {
-		return 0, badRequest("invalid " + key)
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, invalidFieldRequest(key, "invalid "+key+": must be an integer")
 	}
 	return n, nil
 }

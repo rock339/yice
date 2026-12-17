@@ -27,7 +27,11 @@ func (s *Server) handleCalendarOccurrences(w http.ResponseWriter, r *http.Reques
 	fromStr := r.URL.Query().Get("from")
 	toStr := r.URL.Query().Get("to")
 	if fromStr == "" || toStr == "" {
-		writeError(w, r, http.StatusBadRequest, "invalid_request", "from and to are required (RFC3339)", nil)
+		field := "from"
+		if fromStr != "" {
+			field = "to"
+		}
+		validationFailed(w, r, field, "from and to are required (RFC3339)")
 		return
 	}
 	from, err := parseRFC3339Param(fromStr)
@@ -52,7 +56,7 @@ func (s *Server) handleCalendarOccurrences(w http.ResponseWriter, r *http.Reques
 	occ, err := s.Store.QueryOccurrences(r.Context(), info.User.ID, from.UnixMilli(), to.UnixMilli(), tz, layers)
 	if err != nil {
 		if errors.Is(err, store.ErrInvalid) {
-			writeError(w, r, http.StatusBadRequest, "invalid_request", err.Error(), nil)
+			writeStoreErr(w, r, err)
 			return
 		}
 		writeStoreErr(w, r, err)
@@ -92,7 +96,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	if v := q.Get("amount_min"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil {
-			writeError(w, r, http.StatusBadRequest, "invalid_request", "invalid amount_min", nil)
+			validationFailed(w, r, "amount_min", "amount_min must be an integer")
 			return
 		}
 		f.AmountMin = &n
@@ -100,7 +104,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	if v := q.Get("amount_max"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil {
-			writeError(w, r, http.StatusBadRequest, "invalid_request", "invalid amount_max", nil)
+			validationFailed(w, r, "amount_max", "amount_max must be an integer")
 			return
 		}
 		f.AmountMax = &n
@@ -129,7 +133,7 @@ func (s *Server) handleSyncPull(w http.ResponseWriter, r *http.Request) {
 	if v := r.URL.Query().Get("cursor"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || n < 0 {
-			writeError(w, r, http.StatusBadRequest, "invalid_request", "invalid cursor", nil)
+			validationFailed(w, r, "cursor", "cursor must be a non-negative integer")
 			return
 		}
 		cursor = n
@@ -208,23 +212,23 @@ func (s *Server) handleQuickInputParse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(req.Text) == "" {
-		writeError(w, r, http.StatusBadRequest, "invalid_request", "text is required", nil)
+		validationFailed(w, r, "text", "text is required")
 		return
 	}
 	if req.Now == "" {
-		writeError(w, r, http.StatusBadRequest, "invalid_request", "now is required (RFC3339 from client)", nil)
+		validationFailed(w, r, "now", "now is required (RFC3339 from client)")
 		return
 	}
 	now, err := time.Parse(time.RFC3339, req.Now)
 	if err != nil {
-		writeError(w, r, http.StatusBadRequest, "invalid_request", "now must be RFC3339", nil)
+		validationFailed(w, r, "now", "now must be RFC3339")
 		return
 	}
 	if req.TZ == "" {
 		req.TZ = "Asia/Shanghai"
 	}
 	if _, err := time.LoadLocation(req.TZ); err != nil {
-		writeError(w, r, http.StatusBadRequest, "invalid_request", "invalid tz", nil)
+		validationFailed(w, r, "tz", "invalid tz")
 		return
 	}
 	res := parseQuickInput(req.Text, now, req.TZ)

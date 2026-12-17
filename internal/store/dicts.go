@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"strings"
 
 	"yice/internal/auth"
@@ -13,7 +12,7 @@ import (
 func validateName(name string) (string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || len([]rune(name)) > 100 {
-		return "", fmt.Errorf("%w: name must be 1..100 characters", ErrInvalid)
+		return "", invalidField("name", "name must be 1..100 characters")
 	}
 	return name, nil
 }
@@ -133,10 +132,10 @@ func validateAccount(in *Account) error {
 		in.Currency = "CNY"
 	}
 	if len(in.Currency) != 3 {
-		return fmt.Errorf("%w: currency must be 3-letter ISO 4217", ErrInvalid)
+		return invalidField("currency", "currency must be 3-letter ISO 4217")
 	}
 	if len(in.Kind) > 50 {
-		return fmt.Errorf("%w: kind too long", ErrInvalid)
+		return invalidField("kind", "kind too long")
 	}
 	return nil
 }
@@ -248,10 +247,10 @@ func validateCategory(in *Category) error {
 	}
 	in.Name = name
 	if in.Direction != "expense" && in.Direction != "income" {
-		return fmt.Errorf("%w: direction must be expense or income", ErrInvalid)
+		return invalidField("direction", "direction must be expense or income")
 	}
 	if in.ParentID != nil && *in.ParentID != "" && !auth.IsUUIDv7(*in.ParentID) {
-		return fmt.Errorf("%w: invalid parent_id", ErrInvalid)
+		return invalidField("parent_id", "invalid parent_id")
 	}
 	if in.ParentID != nil && *in.ParentID == "" {
 		in.ParentID = nil

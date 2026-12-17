@@ -73,7 +73,7 @@ func (s *Server) handleAdminPatchUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Email == nil {
-		writeError(w, r, http.StatusBadRequest, "invalid_request", "email is required", nil)
+		validationFailed(w, r, "email", "email is required")
 		return
 	}
 	u, err := s.Store.UpdateOwnerEmail(r.Context(), id, *req.Email)
@@ -125,7 +125,8 @@ func (s *Server) handleAdminSendReset(w http.ResponseWriter, r *http.Request) {
 		Body: fmt.Sprintf("重置链接 15 分钟内有效：\n\n%s\n\n如非本人操作请忽略。", link),
 	})
 	if err != nil {
-		writeError(w, r, http.StatusBadGateway, "smtp_error", err.Error(), nil)
+		s.Logger.Printf("request_id=%s method=%s path=%s smtp_error: %v", requestIDFrom(r), r.Method, r.URL.Path, err)
+		writeError(w, r, http.StatusBadGateway, "smtp_error", "SMTP send failed; verify SMTP settings and server logs with request_id", map[string]any{"retryable": true})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"accepted": true, "smtp_configured": true, "expires_at": expiresAt})
@@ -326,7 +327,7 @@ func (s *Server) handleAdminPutSettings(w http.ResponseWriter, r *http.Request) 
 		}
 		ok, _ := urlIsHTTP(b)
 		if !ok {
-			writeError(w, r, http.StatusBadRequest, "invalid_request", "instance.base_url must be http(s) URL", nil)
+			validationFailed(w, r, "instance.base_url", "instance.base_url must be http(s) URL")
 			return
 		}
 		runtime[store.RuntimeBaseURL] = b
@@ -336,7 +337,7 @@ func (s *Server) handleAdminPutSettings(w http.ResponseWriter, r *http.Request) 
 		b := strings.TrimRight(strings.TrimSpace(*req.Bark.DefaultServerURL), "/")
 		ok, _ := urlIsHTTP(b)
 		if !ok {
-			writeError(w, r, http.StatusBadRequest, "invalid_request", "bark.default_server_url must be http(s) URL", nil)
+			validationFailed(w, r, "bark.default_server_url", "bark.default_server_url must be http(s) URL")
 			return
 		}
 		runtime[store.RuntimeBarkDefaultURL] = b
@@ -353,7 +354,7 @@ func (s *Server) handleAdminPutSettings(w http.ResponseWriter, r *http.Request) 
 		}
 		if req.Backup.Retention != nil {
 			if *req.Backup.Retention < 1 || *req.Backup.Retention > 365 {
-				writeError(w, r, http.StatusBadRequest, "invalid_request", "backup.retention must be 1..365", nil)
+				validationFailed(w, r, "backup.retention", "backup.retention must be 1..365")
 				return
 			}
 			runtime[store.RuntimeBackupRetention] = strconv.Itoa(*req.Backup.Retention)
@@ -435,7 +436,8 @@ func (s *Server) handleAdminTestSMTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ch := &reminder.SMTPChannel{Store: s.Store}
 	if _, err := ch.SendTest(r.Context(), req.To); err != nil {
-		writeError(w, r, http.StatusBadGateway, "smtp_test_failed", err.Error(), nil)
+		s.Logger.Printf("request_id=%s method=%s path=%s smtp_test_failed: %v", requestIDFrom(r), r.Method, r.URL.Path, err)
+		writeError(w, r, http.StatusBadGateway, "smtp_test_failed", "SMTP test failed; verify SMTP settings and server logs with request_id", map[string]any{"retryable": true})
 		return
 	}
 	s.audit(r, info, "settings.smtp_tested", "settings", "", "success", "", "")
@@ -474,7 +476,8 @@ func (s *Server) handleAdminTestBark(w http.ResponseWriter, r *http.Request) {
 	}
 	ch := &reminder.BarkChannel{Store: s.Store}
 	if err := ch.SendTest(r.Context(), dev); err != nil {
-		writeError(w, r, http.StatusBadGateway, "bark_test_failed", err.Error(), nil)
+		s.Logger.Printf("request_id=%s method=%s path=%s bark_test_failed: %v", requestIDFrom(r), r.Method, r.URL.Path, err)
+		writeError(w, r, http.StatusBadGateway, "bark_test_failed", "Bark test failed; verify device key/server URL and server logs with request_id", map[string]any{"retryable": true})
 		return
 	}
 	s.audit(r, info, "settings.bark_tested", "bark_device", dev.ID, "success", "", "")
@@ -559,7 +562,7 @@ func (s *Server) handleAdminAuditExport(w http.ResponseWriter, r *http.Request) 
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(map[string]any{"exported_at": store.Now(), "logs": logs})
 	default:
-		writeError(w, r, http.StatusBadRequest, "invalid_request", "format must be csv or json", nil)
+		validationFailed(w, r, "format", "format must be csv or json")
 	}
 }
 
@@ -577,7 +580,8 @@ func (s *Server) handleAdminCreateBackup(w http.ResponseWriter, r *http.Request)
 	info := authFrom(r)
 	b, err := backup.Create(r.Context(), s.Store, s.Store.BackupDir(r.Context()), s.Store.BackupRetention(r.Context()))
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "backup_failed", err.Error(), nil)
+		s.Logger.Printf("request_id=%s method=%s path=%s backup_failed: %v", requestIDFrom(r), r.Method, r.URL.Path, err)
+		writeError(w, r, http.StatusInternalServerError, "backup_failed", "backup failed; check server storage and logs with request_id", map[string]any{"retryable": false})
 		return
 	}
 	s.audit(r, info, "backup.created", "instance", b.Name, "success", "", "")

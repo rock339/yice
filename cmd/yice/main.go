@@ -21,6 +21,7 @@ import (
 	"yice/internal/backup"
 	"yice/internal/reminder"
 	"yice/internal/store"
+	"yice/internal/version"
 	"yice/internal/web"
 )
 
@@ -118,9 +119,8 @@ func main() {
 }
 
 func usage() {
-	fmt.Print(`yice - 一册 服务端 (v0.4)
-
-用法:
+	fmt.Printf("yice - 一册 服务端 (v%s)\n\n", version.Version)
+	fmt.Print(`用法:
   yice serve [--addr :8080] [--data-dir DIR] [--db PATH] [--tick 15s] [--cookie-secure]
   yice admin setup-token [--data-dir DIR]                 重新生成一次性初始化令牌（仅未初始化时）
   yice admin reset-password --username NAME [--password NEW]   宿主机兜底重置密码

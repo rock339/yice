@@ -91,13 +91,109 @@ func openWithConns(path string, maxConns int) (*Store, error) {
 
 func (s *Store) Close() error { return s.DB.Close() }
 
-func (s *Store) migrate() error {
-	if _, err := s.DB.Exec(schemaSQL); err != nil {
-		return fmt.Errorf("migrate: %w", err)
+// SchemaVersion is the latest sequential migration version understood by this
+// binary. Databases with a newer version are rejected instead of silently
+// running against an unknown schema.
+const SchemaVersion = 2
+
+type migration struct {
+	version int
+	name    string
+	up      func(ctx context.Context, tx *sql.Tx) error
+}
+
+var migrations = []migration{
+	{version: 1, name: "initial_schema", up: func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, schemaSQL)
+		return err
+	}},
+	{version: 2, name: "idempotency_status", up: func(ctx context.Context, tx *sql.Tx) error {
+		has, err := tableHasColumn(ctx, tx, "yice_idempotency", "status")
+		if err != nil {
+			return err
+		}
+		if has {
+			return nil
+		}
+		_, err = tx.ExecContext(ctx, `ALTER TABLE yice_idempotency ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'`)
+		return err
+	}},
+}
+
+type rowsQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func tableHasColumn(ctx context.Context, q rowsQuerier, table, column string) (bool, error) {
+	rows, err := q.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return false, err
 	}
-	// Add idempotency status column for existing databases created before
-	// processing/completed states were introduced.
-	_, _ = s.DB.Exec(`ALTER TABLE yice_idempotency ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'`)
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func (s *Store) migrate() error {
+	ctx := context.Background()
+	if _, err := s.DB.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS yice_schema_migrations (
+		version INTEGER PRIMARY KEY,
+		applied_at TEXT NOT NULL
+	)`); err != nil {
+		return fmt.Errorf("migrate: create version table: %w", err)
+	}
+	applied := map[int]bool{}
+	rows, err := s.DB.QueryContext(ctx, `SELECT version FROM yice_schema_migrations ORDER BY version`)
+	if err != nil {
+		return fmt.Errorf("migrate: read versions: %w", err)
+	}
+	for rows.Next() {
+		var v int
+		if err := rows.Scan(&v); err != nil {
+			rows.Close()
+			return fmt.Errorf("migrate: scan versions: %w", err)
+		}
+		applied[v] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("migrate: read versions: %w", err)
+	}
+	for v := range applied {
+		if v > SchemaVersion {
+			return fmt.Errorf("migrate: database schema version %d is newer than supported version %d", v, SchemaVersion)
+		}
+	}
+	for _, m := range migrations {
+		if applied[m.version] {
+			continue
+		}
+		tx, err := s.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("migrate v%d (%s): begin: %w", m.version, m.name, err)
+		}
+		if err := m.up(ctx, tx); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("migrate v%d (%s): %w", m.version, m.name, err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO yice_schema_migrations(version, applied_at) VALUES(?, ?)`, m.version, Now()); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("migrate v%d (%s): record version: %w", m.version, m.name, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("migrate v%d (%s): commit: %w", m.version, m.name, err)
+		}
+	}
 	// Best-effort FTS5 trigram index; fall back to LIKE when unavailable.
 	if _, err := s.DB.Exec(`CREATE VIRTUAL TABLE IF NOT EXISTS yice_items_fts USING fts5(title, body_md, tokenize='trigram')`); err == nil {
 		s.FTS5 = true
@@ -115,10 +211,6 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if _, err := s.DB.Exec(`INSERT OR IGNORE INTO yice_smtp_settings(id, updated_at) VALUES(1, ?)`, Now()); err != nil {
-		return err
-	}
-	_, err := s.DB.Exec(`INSERT OR IGNORE INTO yice_schema_migrations(version, applied_at) VALUES(1, ?)`, Now())
-	if err != nil {
 		return err
 	}
 	return nil
@@ -241,19 +333,105 @@ func IsBusyError(err error) bool {
 	return isSQLiteBusy(err)
 }
 
-func isSQLiteBusy(err error) bool {
+func sqliteBaseCode(err error) (int, bool) {
 	if err == nil {
-		return false
+		return 0, false
 	}
 	var se *sqlite.Error
 	if errors.As(err, &se) {
-		switch se.Code() & 0xFF {
-		case 5, 6: // SQLITE_BUSY, SQLITE_LOCKED (including extended codes)
+		return se.Code() & 0xFF, true
+	}
+	return 0, false
+}
+
+func isSQLiteBusy(err error) bool {
+	if code, ok := sqliteBaseCode(err); ok && (code == 5 || code == 6) {
+		return true // SQLITE_BUSY, SQLITE_LOCKED (including extended codes)
+	}
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") || strings.Contains(msg, "database is locked") || strings.Contains(msg, "database table is locked")
+}
+
+// IsConstraintError reports whether err is a SQLite constraint violation
+// (UNIQUE/CHECK/NOT NULL/FOREIGN KEY) that should not be surfaced as a 500.
+func IsConstraintError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if code, ok := sqliteBaseCode(err); ok && code == 19 {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "constraint failed") || strings.Contains(msg, "constraint violation")
+}
+
+// IsStorageError reports whether err is a persistent SQLite storage failure
+// (readonly, I/O, full disk, corrupt database) rather than a transient lock.
+func IsStorageError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if code, ok := sqliteBaseCode(err); ok {
+		switch code {
+		case 8, 10, 11, 13, 14, 26: // READONLY, IOERR, CORRUPT, FULL, CANTOPEN, NOTADB
 			return true
 		}
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "sqlite_busy") || strings.Contains(msg, "database is locked") || strings.Contains(msg, "database table is locked")
+	for _, s := range []string{"readonly database", "disk i/o error", "database disk image is malformed", "database or disk is full", "unable to open database"} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidationError is a field-level input validation failure. It unwraps to
+// ErrInvalid so existing errors.Is checks keep working while API handlers can
+// expose a stable code plus details.field.
+type ValidationError struct {
+	Field  string
+	Reason string
+}
+
+func (e *ValidationError) Error() string { return e.Reason }
+func (e *ValidationError) Unwrap() error { return ErrInvalid }
+
+func invalidField(field, format string, args ...any) error {
+	return &ValidationError{Field: field, Reason: fmt.Sprintf(format, args...)}
+}
+
+func withField(err error, field string) error {
+	if err == nil {
+		return nil
+	}
+	var ve *ValidationError
+	if errors.As(err, &ve) {
+		cp := *ve
+		cp.Field = field
+		return &cp
+	}
+	if errors.Is(err, ErrInvalid) {
+		msg := strings.TrimPrefix(err.Error(), ErrInvalid.Error()+": ")
+		return &ValidationError{Field: field, Reason: msg}
+	}
+	return err
+}
+
+func prefixField(err error, prefix string) error {
+	if err == nil {
+		return nil
+	}
+	var ve *ValidationError
+	if errors.As(err, &ve) {
+		cp := *ve
+		cp.Field = prefix + cp.Field
+		return &cp
+	}
+	return err
 }
 
 // Tx runs fn inside a transaction, rolling back on error or panic. SQLite
@@ -320,7 +498,7 @@ func parseTimestamp(s string) (time.Time, error) {
 func parseMillis(s string) (int64, error) {
 	t, err := time.Parse(time.RFC3339, s)
 	if err != nil {
-		return 0, fmt.Errorf("%w: invalid instant %q", ErrInvalid, s)
+		return 0, invalidField("timestamp", "invalid instant %q", s)
 	}
 	return t.UTC().UnixMilli(), nil
 }
@@ -350,7 +528,7 @@ func formatMillisPtr(ms *int64) *string {
 
 func validateDate(s string) error {
 	if _, err := time.Parse("2006-01-02", s); err != nil {
-		return fmt.Errorf("%w: invalid date %q (want YYYY-MM-DD)", ErrInvalid, s)
+		return invalidField("date", "invalid date %q (want YYYY-MM-DD)", s)
 	}
 	return nil
 }
@@ -373,7 +551,7 @@ func lookupLocation(tz string) (*time.Location, error) {
 	}
 	loaded, err := time.LoadLocation(tz)
 	if err != nil {
-		return nil, fmt.Errorf("%w: invalid timezone %q", ErrInvalid, tz)
+		return nil, invalidField("tz", "invalid timezone %q", tz)
 	}
 	locationCache.Lock()
 	if _, exists := locationCache.entries[tz]; !exists {
@@ -401,7 +579,7 @@ func loadLocation(tz string) *time.Location {
 
 func validateTZ(tz string) error {
 	if tz == "" {
-		return fmt.Errorf("%w: timezone is required", ErrInvalid)
+		return invalidField("tz", "timezone is required")
 	}
 	_, err := lookupLocation(tz)
 	return err

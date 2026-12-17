@@ -105,20 +105,20 @@ func (s *Store) SaveSMTP(ctx context.Context, c SMTPConfig, newPassword *string)
 		c.Port = 587
 	}
 	if c.Port < 1 || c.Port > 65535 {
-		return nil, fmt.Errorf("%w: port must be 1..65535", ErrInvalid)
+		return nil, invalidField("smtp.port", "port must be 1..65535")
 	}
 	if c.TLSMode == "" {
 		c.TLSMode = "starttls"
 	}
 	if c.TLSMode != "none" && c.TLSMode != "starttls" && c.TLSMode != "tls" {
-		return nil, fmt.Errorf("%w: tls_mode must be none, starttls or tls", ErrInvalid)
+		return nil, invalidField("smtp.tls_mode", "tls_mode must be none, starttls or tls")
 	}
 	c.Host = strings.TrimSpace(c.Host)
 	c.Username = strings.TrimSpace(c.Username)
 	c.FromAddress = strings.TrimSpace(c.FromAddress)
 	c.FromName = strings.TrimSpace(c.FromName)
 	if len(c.Host) > 255 || len(c.FromAddress) > 255 || len(c.FromName) > 120 || len(c.Username) > 255 {
-		return nil, fmt.Errorf("%w: smtp field too long", ErrInvalid)
+		return nil, invalidField("smtp", "smtp field too long")
 	}
 	var encPtr *string
 	if newPassword != nil {
@@ -207,10 +207,10 @@ func (s *Store) CreateBarkDevice(ctx context.Context, ownerID, label, serverURL,
 		serverURL = strings.TrimRight(s.GetRuntime(ctx, RuntimeBarkDefaultURL, DefaultBarkServerURL), "/")
 	}
 	if !validHTTPURL(serverURL) {
-		return nil, fmt.Errorf("%w: invalid server_url", ErrInvalid)
+		return nil, invalidField("server_url", "invalid server_url")
 	}
 	if strings.TrimSpace(deviceKey) == "" {
-		return nil, fmt.Errorf("%w: device_key is required", ErrInvalid)
+		return nil, invalidField("device_key", "device_key is required")
 	}
 	enc, err := s.EncryptSecret(strings.TrimSpace(deviceKey))
 	if err != nil {
@@ -240,7 +240,7 @@ func (s *Store) UpdateBarkDevice(ctx context.Context, ownerID, id string, label,
 	if serverURL != nil {
 		u := strings.TrimRight(strings.TrimSpace(*serverURL), "/")
 		if !validHTTPURL(u) {
-			return nil, fmt.Errorf("%w: invalid server_url", ErrInvalid)
+			return nil, invalidField("server_url", "invalid server_url")
 		}
 		d.ServerURL = u
 	}
@@ -331,10 +331,10 @@ func (s *Store) SaveUserSettings(ctx context.Context, u *UserSettings) (*UserSet
 		return nil, err
 	}
 	if u.QuietStartMin < 0 || u.QuietStartMin >= 24*60 || u.QuietEndMin < 0 || u.QuietEndMin >= 24*60 {
-		return nil, fmt.Errorf("%w: quiet hours minutes must be 0..1439", ErrInvalid)
+		return nil, invalidField("quiet_hours", "quiet hours minutes must be 0..1439")
 	}
 	if u.DefaultChannelsMask < 0 || u.DefaultChannelsMask > (ChannelMaskSMTP|ChannelMaskBark) {
-		return nil, fmt.Errorf("%w: default_channels_mask invalid", ErrInvalid)
+		return nil, invalidField("default_channels_mask", "default_channels_mask invalid")
 	}
 	u.UpdatedAt = Now()
 	_, err := s.DB.ExecContext(ctx, `INSERT INTO yice_user_settings(owner_id,timezone,locale,notify_email,quiet_hours_enabled,quiet_start_min,quiet_end_min,default_channels_mask,include_content,updated_at)

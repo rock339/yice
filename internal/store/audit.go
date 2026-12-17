@@ -99,6 +99,18 @@ func (s *Store) ListAuditAsc(ctx context.Context, f AuditFilter) ([]*AuditLog, e
 		q += ` AND action=?`
 		args = append(args, f.Action)
 	}
+	if f.ActorID != "" {
+		q += ` AND actor_id=?`
+		args = append(args, f.ActorID)
+	}
+	if f.TargetType != "" {
+		q += ` AND target_type=?`
+		args = append(args, f.TargetType)
+	}
+	if f.Result != "" {
+		q += ` AND result=?`
+		args = append(args, f.Result)
+	}
 	if f.From != "" {
 		q += ` AND created_at>=?`
 		args = append(args, f.From)

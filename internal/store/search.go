@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"unicode/utf8"
 )
@@ -164,7 +163,7 @@ func (s *Store) Search(ctx context.Context, ownerID string, f SearchQuery) (*Sea
 		ph := make([]string, len(f.Types))
 		for i, t := range f.Types {
 			if !IsValidType(t) {
-				return nil, fmt.Errorf("%w: unknown type %q", ErrInvalid, t)
+				return nil, invalidField("types", "unknown type %q", t)
 			}
 			ph[i] = "?"
 			args = append(args, t)

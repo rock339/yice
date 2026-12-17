@@ -1,7 +1,7 @@
 # 一册 / yice HTTP API 与契约说明（对齐 v0.4）
 
-> 基线：`/trae/shared/agv2_87b23f925775506ff83a4bdee4f758c25908ef66/yice/design/yice-design.md`（v0.4，75677 字节，sha256 `58d6f554...`）。
-> 本文档按 v0.4 对齐服务端实现；文末第 13 节列出文档未写清处及本实现的补全原则。
+> 设计基线：`yice-design.md`（v0.4；该设计稿不在本仓库内，仓库内以本文档为契约来源）。
+> 程序版本：`0.4.0`（对齐设计基线 v0.4；`/healthz`、`/setup/status`、导出/备份 manifest 与 `yice version` 共用 `internal/version.Version` 单一来源）。文末第 13 节列出文档未写清处及本实现的补全原则，第 14 节列出已知残余限制。
 
 - 基础路径：`/api/v1`；健康检查 `GET /healthz`
 - 数据格式：JSON（导出/备份除外）；时间戳 JSON 使用 RFC 3339 UTC（`2026-12-17T08:00:00Z`）；日期 `YYYY-MM-DD`
@@ -28,7 +28,8 @@
 
 | HTTP | code | 场景 |
 | --- | --- | --- |
-| 400 | `invalid_request` / `invalid_json` | 字段 / 语法错误 |
+| 400 | `validation_failed` | 字段级校验失败；`message` 为可操作原因，`details.field` 指出字段（嵌套项如 `terms[0].amount_minor`） |
+| 400 | `invalid_request` / `invalid_json` | 请求结构/范围错误或 JSON 语法错误；`invalid_json` 在 JSON 类型不匹配时给 `details.field`，语法错误时给 `details.offset` |
 | 400 | `unsupported_recurrence` | 重复规则超出 v1 子集（如 MONTHLY+BYDAY、COUNT 与 UNTIL 同时出现） |
 | 400 | `invalid_setup_token` / `invalid_token` | 一次性令牌无效/过期/已用 |
 | 400 | `invalid_password` | 当前密码错误或新密码不合规（10–256 字符） |
@@ -46,9 +47,11 @@
 | 409 | `diary_date_taken` | 同一 owner 同日已有未删除日记 |
 | 409 | `occurrence_already_settled` | 订阅同一期已结算（未作废） |
 | 409 | `cursor_expired` | 游标失效；`details.resync_required=true`，引导走 `/sync/bootstrap` |
-| 409 | `already_initialized` / `conflict` / `email_taken` / `idempotency_conflict` | 状态或唯一性冲突 |
+| 409 | `already_initialized` / `conflict` / `email_taken` / `idempotency_conflict` | 状态或唯一性冲突（通用 `conflict` 不暴露 SQL 细节） |
 | 429 | `account_locked` / `rate_limited` | 登录连续失败锁定或 IP 限速 |
-| 500 | `internal_error` | 内部错误 |
+| 500 | `internal_error` / `backup_failed` / `attachment_read_failed` | 服务端内部错误：对外返回稳定 `code` 与通用 `message`（附 `request_id`，可据此关联日志），真实根因只写服务端日志并带 `request_id` |
+| 502 | `smtp_error` / `smtp_test_failed` / `bark_test_failed` | 上游通知通道失败；`message` 给出排查方向，详细错误仅进日志（带 `request_id`） |
+| 503 | `database_busy` / `database_unavailable` | SQLite 锁竞争或存储故障；`details.retryable=true`，响应带 `Retry-After`，日志含 `request_id` 与根因 |
 
 ## 2. 初始化、认证与账户（单 owner）
 
@@ -56,7 +59,7 @@ v1 严格单 owner：`yice_instance` 单行约束唯一 owner；不提供注册�
 
 ### 2.1 初始化
 
-- `GET /api/v1/setup/status`（公开）→ `{"initialized":false,"setup_required":true,"version":"0.1.0","instance_name":"一册"}`
+- `GET /api/v1/setup/status`（公开）→ `{"initialized":false,"setup_required":true,"version":"0.4.0","instance_name":"一册"}`
 - 首次启动 `yice serve` 生成 32 字节随机 setup token（24h 有效，一次性），打印到日志并写入 `<data-dir>/setup-token`（0600）；丢失时执行 `yice admin setup-token` 重新生成并作废旧 token
 - 初始化前除 `/healthz`、`/api/v1/setup/status`、`POST /api/v1/setup` 外所有 API 返回 `403 setup_required`
 
@@ -210,7 +213,7 @@ Cookie 会话写操作必须携带 `X-CSRF-Token`（值来自登录/me 响应）
   - 按该期生效条款生成/关联 `ledger_entry`（`subscription_id`+`period_key`），返回 ledger entry
   - 同一期已有未作废结算 → `409 occurrence_already_settled`；作废该账目后恢复未结算
 - 单次跳过：`POST /subscriptions/{id}/occurrences/{occurrence_key}/skip` / `DELETE .../skip`
-- `GET /subscriptions/summary?date&tz`：按币种汇总月/年等值支出与未来 30 天到期额（只统计 active 订阅当前条款）
+- `GET /subscriptions/summary?date&tz`：按币种汇总月/年等值支出与未来 30 天到期额（只统计 active 订阅；当前条款按请求 `date` 选取，缺省为请求 `tz` 的今天；单次最多统计前 500 条 active 订阅）
 
 ### 4.7 字典 `/api/v1/lists` `/accounts` `/categories` `/tags`
 
@@ -265,7 +268,7 @@ Cookie 会话写操作必须携带 `X-CSRF-Token`（值来自登录/me 响应）
 }
 ```
 
-- 返回 `seq > cursor` 的变更，按 `seq ASC`；`limit` 默认 200，最大 500
+- 返回 `seq > cursor` 的变更，按 `seq ASC`；`limit` 默认 200（`<=0` 按默认值），最大 500；`limit > 500` 返回 `400 invalid_request`
 - **游标推进规则**：客户端按序应用变更并提交本地事务后才把本地游标更新为 `next_cursor`；服务端不维护客户端游标
 - 墓碑至少保留 180 天（当前实现不自动清理墓碑，保留更久）；`cursor > 最大 seq`（如恢复备份/重置后）或未来清理导致失效时返回 `409 cursor_expired`，`details.resync_required=true` 并引导 `/sync/bootstrap`
 
@@ -390,7 +393,7 @@ v1 解析子集：显式类型前缀 `/t /m /d /e /l`（及 `/todo` 等）、货
 ### 9.1 用户导出（owner 会话或 `read` scope token；写审计；`Cache-Control: no-store`）
 
 - `GET /api/v1/export/json?include_deleted=1`
-  - `{"manifest":{"format":"yice.export.v1","version":"0.1.0","exported_at","include_deleted","counts":{...},"checksums":{"data_sha256":"..."}},"data":{...}}`
+  - `{"manifest":{"format":"yice.export.v1","version":"0.4.0","exported_at","include_deleted","counts":{...},"checksums":{"data_sha256":"..."}},"data":{...}}`
   - `data`：六类记录（含类型字段、标签、订阅条款、重复规则）、`lists/accounts/categories/tags/item_tags`、`reminders`、`recurrence_exceptions`、`todo_completions`、`attachments`（元数据）；**不含密码、会话、token、SMTP/Bark 密钥、主密钥与审计**
 - `GET /api/v1/export/ledger.csv`：`occurred_date,direction,amount,currency,account,category,note,subscription,period_key,voided_at`；金额精确十进制字符串（`3500` → `35.00`）；RFC 4180 转义；以 `= + - @` 开头的文本前置 `'` 防公式注入；含已作废记录及 `voided_at`
 - `GET /api/v1/export/subscriptions.csv`：`title,amount,currency,cycle,next_due,status`
@@ -406,9 +409,9 @@ v1 解析子集：显式类型前缀 `/t /m /d /e /l`（及 `/todo` 等）、货
 
 - CLI：`yice backup create --to <dir>`；`yice backup restore <file>`（先停服务）
 - 后台：`POST /api/v1/admin/backups` 创建；`GET /api/v1/admin/backups` 列出（显示目录、保留数、大小、时间）；服务进程内每日自动备份一次，默认保留 7 份
-- 容器格式（文档未规定）：`.yicebak` zip，包含 `yice.db`（`VACUUM INTO` 一致性快照）、`manifest.json`（`schema_version, program_version, created_at, checksum(sha256 of yice.db), contains_credentials, has_attachments`）与 `attachments/`
+- 容器格式（文档未规定）：`.yicebak` zip，包含 `yice.db`（`VACUUM INTO` 一致性快照）、`manifest.json`（`schema_version` 当前为 `2`、`program_version` 为 `0.4.0`、`created_at, checksum(sha256 of yice.db), contains_credentials, has_attachments`）与 `attachments/`
 - 备份包含用户密码哈希、会话、API token 哈希、加密后的 SMTP/Bark 密钥、审计；**不包含主密钥、环境变量与启动配置**
-- 恢复：校验 manifest 与 sha256 → 替换 DB（清理 WAL/SHM）→ 恢复附件 → 启动后执行结构升级 → 吊销全部会话与 API token → 写 `backup.restored` 审计；若缺少原主密钥，SMTP/Bark 密钥无法解密，需要重配
+- 恢复：校验 manifest 与 sha256 → 替换 DB（清理 WAL/SHM）→ 恢复附件 → 打开数据库时按 `yice_schema_migrations` 顺序执行未应用迁移（当前版本 2）→ 吊销全部会话与 API token → 写 `backup.restored` 审计；若缺少原主密钥，SMTP/Bark 密钥无法解密，需要重配
 - 删除账号不会清理历史备份；数据库文件页需 `VACUUM` 回收
 
 ## 10. 管理后台（`/admin/*`）
@@ -470,7 +473,7 @@ CGO_ENABLED=0 go build -o yice ./cmd/yice
 | `yice_items` + `yice_todos/diaries/events/ledger_entries/subscriptions` | 共享主表 + 类型侧表（备忘无侧表） |
 | `yice_subscription_terms` | 订阅条款版本（历史不可改写） |
 | `yice_recurrence_rules/exceptions` / `yice_todo_completions` | 重复规则、单次例外、按次完成 |
-| `yice_change_log` / `yice_idempotency` / `yice_schema_migrations` | 同步日志、幂等、迁移 |
+| `yice_change_log` / `yice_idempotency` / `yice_schema_migrations` | 同步日志、幂等、顺序迁移版本表（v1 初始结构；v2 为 `yice_idempotency.status` 补列） |
 | `yice_occurrences` | 可重建日历读模型（不存正文/提醒状态） |
 | `yice_reminders` / `yice_reminder_jobs` / `yice_reminder_deliveries` | 提醒定义 / 任务 / 逐通道投递 |
 | `yice_audit_log` | 审计（180 天保留清理） |
@@ -498,3 +501,14 @@ CGO_ENABLED=0 go build -o yice ./cmd/yice
 18. **附件与同步**：按 v0.4 M7 实现图片附件上传/下载/软删与备份包含；元数据进入 `change_log` 并随 bootstrap/pull 下发，但附件实体本身不在 `/sync/push` 中上传（通过 HTTP 接口上传，批量推送返回 `attachment_upload_via_api`）。
 19. **幂等范围**：`Idempotency-Key` 强制用于实体创建、字典/提醒创建、`/sync/push`、`/batch`；`settle`/`terms` 等动作依赖唯一约束或 `If-Match`（未强制 Idempotency-Key，文档未逐一列出）。
 20. **未单独实现的文档周边项**：管理后台「公开访问限制」未做独立配置（由反代/监听配置承担）；审计清理周期固定 180 天未暴露可调配置；快速输入解析只覆盖上述 v1 子集。
+
+## 14. 已知残余限制（截至 0.4.0）
+
+以下条目经 `docs/optimization-audit.md` 实测确认，本批仅做文档对齐/打磨，尚未修复代码，客户端对接时需知悉：
+
+- **搜索高亮与日期过滤**：`highlights` 的 `start/end` 为对原文的 rune 下标，但当前实现按大小写折叠后的字符串计算偏移；遇到折叠后长度变化的字符（如 `İ`）会偏移。搜索 `from/to` 对 `starts_at/due_at` 采用 UTC 日期。
+- **快速输入解析 v1**：不校验日历存在性（如不存在的日期可被接受、2 月 31 日归一化），金额边界未完全收紧；仅覆盖第 7.2 节列出的词法子集。
+- **提醒挂载**：允许在无日期待办上创建提醒，但不会触发（无 occurrence 可展开）。
+- **导出边界**：CSV 公式注入防护仅检查字段首字符是否为 `= + - @`（前导空白/制表符未覆盖）；iCal 中无截止日期且无重复的待办不导出 `VTODO`，重复待办的例外（跳过/覆盖）目前只在日程上导出。
+- **备份/密钥**：备份不含主密钥；缺少原 `secret.key`/`YICE_SECRET_KEY` 时，恢复后的 SMTP/Bark 密文无法解密，需要重配。
+- **Apple 客户端**：需在 macOS/Xcode 真机上完成的编译、测试与 Keychain/FileProtection 验证清单见 [`clients/apple/README.md`](../clients/apple/README.md)。

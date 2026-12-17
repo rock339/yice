@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
@@ -33,24 +32,24 @@ func (s *Store) AttachmentsDir() string {
 // content are rejected regardless of the client-declared Content-Type.
 func DetectImageMime(data []byte) (string, int, int, error) {
 	if len(data) == 0 {
-		return "", 0, 0, fmt.Errorf("%w: attachment must not be empty", ErrInvalid)
+		return "", 0, 0, invalidField("file", "attachment must not be empty")
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
-		return "", 0, 0, fmt.Errorf("%w: unsupported or corrupt image", ErrInvalid)
+		return "", 0, 0, invalidField("file", "unsupported or corrupt image")
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 {
-		return "", 0, 0, fmt.Errorf("%w: invalid image dimensions", ErrInvalid)
+		return "", 0, 0, invalidField("file", "invalid image dimensions")
 	}
 	if int64(cfg.Width)*int64(cfg.Height) > MaxAttachmentPixels {
-		return "", 0, 0, fmt.Errorf("%w: image %dx%d exceeds the %d pixel limit", ErrInvalid, cfg.Width, cfg.Height, MaxAttachmentPixels)
+		return "", 0, 0, invalidField("file", "image %dx%d exceeds the %d pixel limit", cfg.Width, cfg.Height, MaxAttachmentPixels)
 	}
 	img, decodedFormat, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
-		return "", 0, 0, fmt.Errorf("%w: image could not be fully decoded", ErrInvalid)
+		return "", 0, 0, invalidField("file", "image could not be fully decoded")
 	}
 	if decodedFormat != format {
-		return "", 0, 0, fmt.Errorf("%w: image format changed during decode", ErrInvalid)
+		return "", 0, 0, invalidField("file", "image format changed during decode")
 	}
 	var mime string
 	switch format {
@@ -61,18 +60,18 @@ func DetectImageMime(data []byte) (string, int, int, error) {
 	case "webp":
 		mime = "image/webp"
 	default:
-		return "", 0, 0, fmt.Errorf("%w: only PNG, JPEG and WebP images are supported", ErrInvalid)
+		return "", 0, 0, invalidField("file", "only PNG, JPEG and WebP images are supported")
 	}
 	bounds := img.Bounds()
 	if bounds.Dx() <= 0 || bounds.Dy() <= 0 {
-		return "", 0, 0, fmt.Errorf("%w: invalid image bounds", ErrInvalid)
+		return "", 0, 0, invalidField("file", "invalid image bounds")
 	}
 	return mime, cfg.Width, cfg.Height, nil
 }
 
 func (s *Store) CreateAttachment(ctx context.Context, ownerID, itemID, fileName string, data []byte) (*Attachment, error) {
 	if len(data) == 0 || len(data) > MaxAttachmentBytes {
-		return nil, fmt.Errorf("%w: attachment must be 1 byte..10 MiB", ErrInvalid)
+		return nil, invalidField("file", "attachment must be 1 byte..10 MiB")
 	}
 	mimeType, width, height, err := DetectImageMime(data)
 	if err != nil {

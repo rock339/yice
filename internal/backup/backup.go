@@ -22,9 +22,10 @@ import (
 	"time"
 
 	"yice/internal/store"
+	"yice/internal/version"
 )
 
-const ProgramVersion = "0.1.0"
+const ProgramVersion = version.Version
 
 type Manifest struct {
 	Format              string `json:"format"`
@@ -74,7 +75,7 @@ func Create(ctx context.Context, st *store.Store, dir string, retention int) (*B
 	checksum := hex.EncodeToString(sum[:])
 	now := time.Now().UTC()
 	manifest := Manifest{
-		Format: "yice.backup.v1", SchemaVersion: 1, ProgramVersion: ProgramVersion,
+		Format: "yice.backup.v1", SchemaVersion: store.SchemaVersion, ProgramVersion: ProgramVersion,
 		CreatedAt: now.Format(time.RFC3339), Checksum: checksum, ContainsCredentials: true,
 	}
 	attDir := filepath.Join(st.Dir, "attachments")

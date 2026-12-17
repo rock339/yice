@@ -20,7 +20,7 @@ func (s *Server) handleExportJSON(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, info, "export.json", "user", info.User.ID, "success", "", "")
 	exportHeaders(w, "application/json; charset=utf-8", "yice-export.json")
 	if err := export.WriteJSON(r.Context(), s.Store, info.User.ID, includeDeleted, w); err != nil {
-		s.Logger.Printf("export json failed: %v", err)
+		s.Logger.Printf("request_id=%s export json failed: %v", requestIDFrom(r), err)
 	}
 }
 
@@ -29,7 +29,7 @@ func (s *Server) handleExportLedgerCSV(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, info, "export.ledger_csv", "user", info.User.ID, "success", "", "")
 	exportHeaders(w, "text/csv; charset=utf-8", "ledger_entries.csv")
 	if err := export.WriteLedgerCSV(r.Context(), s.Store, info.User.ID, w); err != nil {
-		s.Logger.Printf("export ledger csv failed: %v", err)
+		s.Logger.Printf("request_id=%s export ledger csv failed: %v", requestIDFrom(r), err)
 	}
 }
 
@@ -38,7 +38,7 @@ func (s *Server) handleExportSubscriptionsCSV(w http.ResponseWriter, r *http.Req
 	s.audit(r, info, "export.subscriptions_csv", "user", info.User.ID, "success", "", "")
 	exportHeaders(w, "text/csv; charset=utf-8", "subscriptions.csv")
 	if err := export.WriteSubscriptionsCSV(r.Context(), s.Store, info.User.ID, w); err != nil {
-		s.Logger.Printf("export subscriptions csv failed: %v", err)
+		s.Logger.Printf("request_id=%s export subscriptions csv failed: %v", requestIDFrom(r), err)
 	}
 }
 
@@ -47,7 +47,7 @@ func (s *Server) handleExportTodosCSV(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, info, "export.todos_csv", "user", info.User.ID, "success", "", "")
 	exportHeaders(w, "text/csv; charset=utf-8", "todos.csv")
 	if err := export.WriteTodosCSV(r.Context(), s.Store, info.User.ID, w); err != nil {
-		s.Logger.Printf("export todos csv failed: %v", err)
+		s.Logger.Printf("request_id=%s export todos csv failed: %v", requestIDFrom(r), err)
 	}
 }
 
@@ -65,26 +65,26 @@ func (s *Server) handleExportICAL(w http.ResponseWriter, r *http.Request) {
 	// Validate early so errors return JSON rather than corrupted ics.
 	fromT, err := time.Parse("2006-01-02", from)
 	if err != nil {
-		writeError(w, r, http.StatusBadRequest, "invalid_request", "from must be YYYY-MM-DD", nil)
+		validationFailed(w, r, "from", "from must be YYYY-MM-DD")
 		return
 	}
 	toT, err := time.Parse("2006-01-02", to)
 	if err != nil {
-		writeError(w, r, http.StatusBadRequest, "invalid_request", "to must be YYYY-MM-DD", nil)
+		validationFailed(w, r, "to", "to must be YYYY-MM-DD")
 		return
 	}
 	if toT.Before(fromT) {
-		writeError(w, r, http.StatusBadRequest, "invalid_request", "to must not be before from", nil)
+		validationFailed(w, r, "to", "to must not be before from")
 		return
 	}
 	if toT.Sub(fromT) > 731*24*time.Hour {
-		writeError(w, r, http.StatusBadRequest, "invalid_request", "ical range must not exceed 2 years", nil)
+		validationFailed(w, r, "to", "ical range must not exceed 2 years")
 		return
 	}
 	s.audit(r, info, "export.ical", "user", info.User.ID, "success", "", from+".."+to)
 	exportHeaders(w, "text/calendar; charset=utf-8", "yice-"+from+"_"+to+".ics")
 	if err := export.WriteICS(r.Context(), s.Store, info.User.ID, from, to, w); err != nil {
-		s.Logger.Printf("export ical failed: %v", err)
+		s.Logger.Printf("request_id=%s export ical failed: %v", requestIDFrom(r), err)
 	}
 }
 

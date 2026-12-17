@@ -14,11 +14,12 @@ import (
 	"time"
 
 	"yice/internal/store"
+	"yice/internal/version"
 )
 
 const (
 	JSONFormatVersion = "yice.export.v1"
-	ProgramVersion    = "0.1.0"
+	ProgramVersion    = version.Version
 )
 
 type Manifest struct {

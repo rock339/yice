@@ -66,17 +66,17 @@ func validateItemID(id string) (string, error) {
 		return auth.NewUUIDv7(), nil
 	}
 	if !auth.IsUUIDv7(id) {
-		return "", fmt.Errorf("%w: id must be a UUIDv7", ErrInvalid)
+		return "", invalidField("id", "id must be a UUIDv7")
 	}
 	return id, nil
 }
 
 func validateCommon(title, bodyMD string) error {
 	if len([]rune(title)) > 500 {
-		return fmt.Errorf("%w: title too long", ErrInvalid)
+		return invalidField("title", "title too long")
 	}
 	if len(bodyMD) > 1<<20 {
-		return fmt.Errorf("%w: body_md too long", ErrInvalid)
+		return invalidField("body_md", "body_md too long")
 	}
 	return nil
 }
@@ -109,12 +109,12 @@ func saveTagsTx(ctx context.Context, tx dbTX, ownerID, itemID string, tagIDs []s
 			continue
 		}
 		if !auth.IsUUIDv7(id) {
-			return fmt.Errorf("%w: invalid tag id", ErrInvalid)
+			return invalidField("tag_ids", "invalid tag id")
 		}
 		var owner string
 		err := tx.QueryRowContext(ctx, `SELECT owner_id FROM yice_tags WHERE id=?`, id).Scan(&owner)
 		if errors.Is(err, sql.ErrNoRows) || (err == nil && owner != ownerID) {
-			return fmt.Errorf("%w: tag not found", ErrInvalid)
+			return invalidField("tag_ids", "tag not found")
 		}
 		if err != nil {
 			return err
@@ -191,64 +191,64 @@ func validateTodo(ctx context.Context, tx dbTX, ownerID string, in *Todo) error 
 		in.Status = "open"
 	case "open", "done", "canceled":
 	default:
-		return fmt.Errorf("%w: todo status must be open|done|canceled", ErrInvalid)
+		return invalidField("status", "todo status must be open|done|canceled")
 	}
 	if in.Priority < 0 || in.Priority > 3 {
-		return fmt.Errorf("%w: priority must be 0..3", ErrInvalid)
+		return invalidField("priority", "priority must be 0..3")
 	}
 	if in.DueDate != nil && *in.DueDate != "" {
 		if err := validateDate(*in.DueDate); err != nil {
-			return err
+			return withField(err, "due_date")
 		}
 	} else {
 		in.DueDate = nil
 	}
 	if in.DueAt != nil && *in.DueAt != "" {
 		if _, err := parseMillis(*in.DueAt); err != nil {
-			return err
+			return withField(err, "due_at")
 		}
 	} else {
 		in.DueAt = nil
 	}
 	if in.DueDate != nil && in.DueAt != nil {
-		return fmt.Errorf("%w: due_date and due_at are mutually exclusive", ErrInvalid)
+		return invalidField("due_date", "due_date and due_at are mutually exclusive")
 	}
 	if in.DueTZ == "" {
 		in.DueTZ = "Asia/Shanghai"
 	}
 	if err := validateTZ(in.DueTZ); err != nil {
-		return err
+		return withField(err, "due_tz")
 	}
 	if in.CompletedAt != nil && *in.CompletedAt != "" {
 		if _, err := parseMillis(*in.CompletedAt); err != nil {
-			return err
+			return withField(err, "completed_at")
 		}
 	} else {
 		in.CompletedAt = nil
 	}
 	if in.ListID != nil && *in.ListID != "" {
 		if !auth.IsUUIDv7(*in.ListID) {
-			return fmt.Errorf("%w: invalid list_id", ErrInvalid)
+			return invalidField("list_id", "invalid list_id")
 		}
 		var owner string
 		if err := tx.QueryRowContext(ctx, `SELECT owner_id FROM yice_lists WHERE id=?`, *in.ListID).Scan(&owner); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("%w: list not found", ErrInvalid)
+				return invalidField("list_id", "list not found")
 			}
 			return err
 		}
 		if owner != ownerID {
-			return fmt.Errorf("%w: list not found", ErrInvalid)
+			return invalidField("list_id", "list not found")
 		}
 	} else {
 		in.ListID = nil
 	}
 	rule, err := NormalizeRule(in.Recurrence, in.DueTZ, "skip")
 	if err != nil {
-		return err
+		return withField(err, "recurrence")
 	}
 	if rule != nil && in.DueDate == nil && in.DueAt == nil {
-		return fmt.Errorf("%w: recurring todo requires due_date or due_at", ErrInvalid)
+		return invalidField("recurrence", "recurring todo requires due_date or due_at")
 	}
 	in.Recurrence = rule
 	return nil
@@ -631,7 +631,7 @@ func validateDiary(in *Diary) error {
 		return err
 	}
 	if err := validateDate(in.DiaryDate); err != nil {
-		return fmt.Errorf("%w: diary_date must be YYYY-MM-DD", ErrInvalid)
+		return invalidField("diary_date", "diary_date must be YYYY-MM-DD")
 	}
 	return nil
 }
@@ -859,52 +859,52 @@ func validateEvent(in *Event) error {
 		in.TZ = "Asia/Shanghai"
 	}
 	if err := validateTZ(in.TZ); err != nil {
-		return err
+		return withField(err, "tz")
 	}
 	if len(in.Location) > 300 {
-		return fmt.Errorf("%w: location too long", ErrInvalid)
+		return invalidField("location", "location too long")
 	}
 	if in.AllDay {
 		if in.StartDate == nil || *in.StartDate == "" {
-			return fmt.Errorf("%w: all-day event requires start_date", ErrInvalid)
+			return invalidField("start_date", "all-day event requires start_date")
 		}
 		if err := validateDate(*in.StartDate); err != nil {
-			return err
+			return withField(err, "start_date")
 		}
 		if in.EndDate == nil || *in.EndDate == "" {
 			e := addDaysDate(*in.StartDate, 1)
 			in.EndDate = &e
 		}
 		if err := validateDate(*in.EndDate); err != nil {
-			return err
+			return withField(err, "end_date")
 		}
 		if *in.EndDate <= *in.StartDate {
-			return fmt.Errorf("%w: end_date must be after start_date (half-open)", ErrInvalid)
+			return invalidField("end_date", "end_date must be after start_date (half-open)")
 		}
 		in.StartsAt = nil
 		in.EndsAt = nil
 	} else {
 		if in.StartDate != nil || in.EndDate != nil {
-			return fmt.Errorf("%w: timed event must use starts_at/ends_at", ErrInvalid)
+			return invalidField("starts_at", "timed event must use starts_at/ends_at")
 		}
 		if in.StartsAt == nil || in.EndsAt == nil {
-			return fmt.Errorf("%w: timed event requires starts_at and ends_at", ErrInvalid)
+			return invalidField("starts_at", "timed event requires starts_at and ends_at")
 		}
 		sm, err := parseMillis(*in.StartsAt)
 		if err != nil {
-			return err
+			return withField(err, "starts_at")
 		}
 		em, err := parseMillis(*in.EndsAt)
 		if err != nil {
-			return err
+			return withField(err, "ends_at")
 		}
 		if em <= sm {
-			return fmt.Errorf("%w: ends_at must be after starts_at", ErrInvalid)
+			return invalidField("ends_at", "ends_at must be after starts_at")
 		}
 	}
 	rule, err := NormalizeRule(in.Recurrence, in.TZ, "skip")
 	if err != nil {
-		return err
+		return withField(err, "recurrence")
 	}
 	in.Recurrence = rule
 	return nil
@@ -1122,23 +1122,23 @@ func validateLedger(in *LedgerEntry) error {
 		return err
 	}
 	if err := validateDate(in.OccurredDate); err != nil {
-		return fmt.Errorf("%w: occurred_date must be YYYY-MM-DD", ErrInvalid)
+		return invalidField("occurred_date", "occurred_date must be YYYY-MM-DD")
 	}
 	if in.Direction != "expense" && in.Direction != "income" {
-		return fmt.Errorf("%w: direction must be expense or income", ErrInvalid)
+		return invalidField("direction", "direction must be expense or income")
 	}
 	if in.AmountMinor < 0 {
-		return fmt.Errorf("%w: amount_minor must be >= 0", ErrInvalid)
+		return invalidField("amount_minor", "amount_minor must be >= 0")
 	}
 	if in.AmountMinor > MaxAmountMinor {
-		return fmt.Errorf("%w: amount_minor too large (max %d)", ErrInvalid, MaxAmountMinor)
+		return invalidField("amount_minor", "amount_minor too large (max %d)", MaxAmountMinor)
 	}
 	in.Currency = strings.ToUpper(strings.TrimSpace(in.Currency))
 	if in.Currency == "" {
 		in.Currency = "CNY"
 	}
 	if len(in.Currency) != 3 {
-		return fmt.Errorf("%w: currency must be 3-letter ISO 4217", ErrInvalid)
+		return invalidField("currency", "currency must be 3-letter ISO 4217")
 	}
 	return nil
 }
@@ -1410,20 +1410,20 @@ func (s *Store) ListLedgerEntries(ctx context.Context, ownerID string, f LedgerF
 
 func validateTerm(t *SubscriptionTerm) error {
 	if err := validateDate(t.EffectiveFrom); err != nil {
-		return fmt.Errorf("%w: effective_from must be YYYY-MM-DD", ErrInvalid)
+		return invalidField("effective_from", "effective_from must be YYYY-MM-DD")
 	}
 	if t.AmountMinor < 0 {
-		return fmt.Errorf("%w: amount_minor must be >= 0", ErrInvalid)
+		return invalidField("amount_minor", "amount_minor must be >= 0")
 	}
 	if t.AmountMinor > MaxAmountMinor {
-		return fmt.Errorf("%w: amount_minor too large (max %d)", ErrInvalid, MaxAmountMinor)
+		return invalidField("amount_minor", "amount_minor too large (max %d)", MaxAmountMinor)
 	}
 	t.Currency = strings.ToUpper(strings.TrimSpace(t.Currency))
 	if t.Currency == "" {
 		t.Currency = "CNY"
 	}
 	if len(t.Currency) != 3 {
-		return fmt.Errorf("%w: currency must be 3-letter ISO 4217", ErrInvalid)
+		return invalidField("currency", "currency must be 3-letter ISO 4217")
 	}
 	t.Freq = strings.ToUpper(strings.TrimSpace(t.Freq))
 	switch t.Freq {
@@ -1438,19 +1438,19 @@ func validateTerm(t *SubscriptionTerm) error {
 		return fmt.Errorf("%w: interval out of range", ErrUnsupportedRecurrence)
 	}
 	if t.BillingDay != nil && (*t.BillingDay < 1 || *t.BillingDay > 31) {
-		return fmt.Errorf("%w: billing_day must be 1..31", ErrInvalid)
+		return invalidField("billing_day", "billing_day must be 1..31")
 	}
 	if t.MonthEndPolicy == "" {
 		t.MonthEndPolicy = "clamp"
 	}
 	if t.MonthEndPolicy != "clamp" && t.MonthEndPolicy != "skip" {
-		return fmt.Errorf("%w: month_end_policy must be clamp or skip", ErrInvalid)
+		return invalidField("month_end_policy", "month_end_policy must be clamp or skip")
 	}
 	if t.TZ == "" {
 		t.TZ = "Asia/Shanghai"
 	}
 	if err := validateTZ(t.TZ); err != nil {
-		return err
+		return withField(err, "tz")
 	}
 	return nil
 }
@@ -1465,17 +1465,17 @@ func validateSubscription(ctx context.Context, tx dbTX, ownerID string, in *Subs
 	switch in.Status {
 	case "active", "paused", "ended":
 	default:
-		return fmt.Errorf("%w: status must be active|paused|ended", ErrInvalid)
+		return invalidField("status", "status must be active|paused|ended")
 	}
 	if err := validateDate(in.StartDate); err != nil {
-		return fmt.Errorf("%w: start_date must be YYYY-MM-DD", ErrInvalid)
+		return invalidField("start_date", "start_date must be YYYY-MM-DD")
 	}
 	if in.EndDate != nil && *in.EndDate != "" {
 		if err := validateDate(*in.EndDate); err != nil {
-			return err
+			return withField(err, "end_date")
 		}
 		if *in.EndDate < in.StartDate {
-			return fmt.Errorf("%w: end_date before start_date", ErrInvalid)
+			return invalidField("end_date", "end_date before start_date")
 		}
 	} else {
 		in.EndDate = nil
@@ -1484,12 +1484,12 @@ func validateSubscription(ctx context.Context, tx dbTX, ownerID string, in *Subs
 		in.TZ = "Asia/Shanghai"
 	}
 	if err := validateTZ(in.TZ); err != nil {
-		return err
+		return withField(err, "tz")
 	}
 	seen := map[string]bool{}
 	for i := range in.Terms {
 		if err := validateTerm(&in.Terms[i]); err != nil {
-			return err
+			return prefixField(err, fmt.Sprintf("terms[%d].", i))
 		}
 		if in.Terms[i].TZ == "Asia/Shanghai" && in.TZ != "Asia/Shanghai" {
 			in.Terms[i].TZ = in.TZ
@@ -1498,12 +1498,12 @@ func validateSubscription(ctx context.Context, tx dbTX, ownerID string, in *Subs
 			in.Terms[i].ID = auth.NewUUIDv7()
 		}
 		if seen[in.Terms[i].EffectiveFrom] {
-			return fmt.Errorf("%w: duplicate effective_from", ErrInvalid)
+			return invalidField("terms", "duplicate effective_from")
 		}
 		seen[in.Terms[i].EffectiveFrom] = true
 	}
 	if requireTerm && len(in.Terms) == 0 {
-		return fmt.Errorf("%w: initial subscription term is required", ErrInvalid)
+		return invalidField("terms", "initial subscription term is required")
 	}
 	_ = ctx
 	_ = ownerID
@@ -1668,7 +1668,7 @@ func (s *Store) UpdateSubscription(ctx context.Context, ownerID, id string, base
 			return err
 		}
 		if len(in.Terms) > 0 {
-			return fmt.Errorf("%w: terms are versioned; use POST /subscriptions/{id}/terms", ErrInvalid)
+			return invalidField("terms", "terms are versioned; use POST /subscriptions/{id}/terms")
 		}
 		in.Terms = nil
 		if err := validateSubscription(ctx, tx, ownerID, in, false); err != nil {
@@ -1727,7 +1727,7 @@ func (s *Store) AddSubscriptionTerm(ctx context.Context, ownerID, subID string, 
 		if in.ID == "" {
 			in.ID = auth.NewUUIDv7()
 		} else if !auth.IsUUIDv7(in.ID) {
-			return fmt.Errorf("%w: id must be UUIDv7", ErrInvalid)
+			return invalidField("id", "id must be UUIDv7")
 		}
 		if err := validateTerm(in); err != nil {
 			return err
@@ -1809,7 +1809,7 @@ func effectiveTerm(terms []SubscriptionTerm, date string) *SubscriptionTerm {
 // partial index guarantees one non-voided settlement per period.
 func (s *Store) SettleSubscription(ctx context.Context, ownerID, subID, periodKey, occurredDate, note string, accountID, categoryID *string) (*LedgerEntry, error) {
 	if err := validateDate(periodKey); err != nil {
-		return nil, fmt.Errorf("%w: period_key must be YYYY-MM-DD", ErrInvalid)
+		return nil, invalidField("period_key", "period_key must be YYYY-MM-DD")
 	}
 	if occurredDate == "" {
 		occurredDate = periodKey
@@ -1829,7 +1829,7 @@ func (s *Store) SettleSubscription(ctx context.Context, ownerID, subID, periodKe
 		}
 		term := effectiveTerm(sub.Terms, periodKey)
 		if term == nil {
-			return fmt.Errorf("%w: no term effective at %s", ErrInvalid, periodKey)
+			return invalidField("period_key", "no term effective at %s", periodKey)
 		}
 		var existing string
 		err = tx.QueryRowContext(ctx, `SELECT item_id FROM yice_ledger_entries WHERE subscription_id=? AND period_key=? AND voided_at IS NULL`, subID, periodKey).Scan(&existing)
@@ -2046,7 +2046,7 @@ func (s *Store) CompleteTodo(ctx context.Context, ownerID, id, occurrenceKey str
 		nowS := formatMillis(nowMs)
 		if todo.Recurrence == nil {
 			if baseKey, ok := todoBaseOccurrenceKey(todo); ok && occurrenceKey != "" && occurrenceKey != baseKey {
-				return fmt.Errorf("%w: unknown occurrence_key", ErrInvalid)
+				return invalidField("occurrence_key", "unknown occurrence_key")
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE yice_todos SET status='done', completed_at=? WHERE item_id=?`, nowMs, id); err != nil {
 				return err
@@ -2065,7 +2065,7 @@ func (s *Store) CompleteTodo(ctx context.Context, ownerID, id, occurrenceKey str
 			}
 		} else {
 			if occurrenceKey == "" {
-				return fmt.Errorf("%w: occurrence_key is required for recurring todo", ErrInvalid)
+				return invalidField("occurrence_key", "occurrence_key is required for recurring todo")
 			}
 			var oldRev int
 			var oldCompleted sql.NullInt64
@@ -2146,7 +2146,7 @@ func (s *Store) UncompleteTodo(ctx context.Context, ownerID, id, occurrenceKey s
 			}
 		} else {
 			if occurrenceKey == "" {
-				return fmt.Errorf("%w: occurrence_key is required", ErrInvalid)
+				return invalidField("occurrence_key", "occurrence_key is required")
 			}
 			var oldRev int
 			err := tx.QueryRowContext(ctx, `SELECT rev FROM yice_todo_completions WHERE item_id=? AND occurrence_key=?`, id, occurrenceKey).Scan(&oldRev)
@@ -2215,7 +2215,7 @@ func upsertExceptionTx(ctx context.Context, tx *sql.Tx, ownerID, itemID, occurre
 
 func (s *Store) SkipOccurrence(ctx context.Context, ownerID, itemID, expectedType, occurrenceKey string) (*ItemCommon, error) {
 	if !strings.HasSuffix(occurrenceKey, ":"+itemID) {
-		return nil, fmt.Errorf("%w: occurrence_key does not belong to item", ErrInvalid)
+		return nil, invalidField("occurrence_key", "occurrence_key does not belong to item")
 	}
 	var out *ItemCommon
 	err := s.Tx(ctx, func(tx *sql.Tx) error {
@@ -2252,7 +2252,7 @@ func (s *Store) SkipOccurrence(ctx context.Context, ownerID, itemID, expectedTyp
 
 func (s *Store) OverrideEventOccurrence(ctx context.Context, ownerID, itemID, occurrenceKey string, startsAt, endsAt, startDate, endDate *string) (*Event, error) {
 	if !strings.HasSuffix(occurrenceKey, ":"+itemID) {
-		return nil, fmt.Errorf("%w: occurrence_key does not belong to item", ErrInvalid)
+		return nil, invalidField("occurrence_key", "occurrence_key does not belong to item")
 	}
 	var out *Event
 	err := s.Tx(ctx, func(tx *sql.Tx) error {
@@ -2269,32 +2269,32 @@ func (s *Store) OverrideEventOccurrence(ctx context.Context, ownerID, itemID, oc
 		}
 		if ev.AllDay {
 			if startDate == nil || endDate == nil {
-				return fmt.Errorf("%w: all-day override requires start_date and end_date", ErrInvalid)
+				return invalidField("start_date", "all-day override requires start_date and end_date")
 			}
 			if err := validateDate(*startDate); err != nil {
-				return err
+				return withField(err, "start_date")
 			}
 			if err := validateDate(*endDate); err != nil {
-				return err
+				return withField(err, "end_date")
 			}
 			if *endDate <= *startDate {
-				return fmt.Errorf("%w: override end_date must be after start_date", ErrInvalid)
+				return invalidField("end_date", "override end_date must be after start_date")
 			}
 			startsAt, endsAt = nil, nil
 		} else {
 			if startsAt == nil || endsAt == nil {
-				return fmt.Errorf("%w: timed override requires starts_at and ends_at", ErrInvalid)
+				return invalidField("starts_at", "timed override requires starts_at and ends_at")
 			}
 			sm, err := parseMillis(*startsAt)
 			if err != nil {
-				return err
+				return withField(err, "starts_at")
 			}
 			em, err := parseMillis(*endsAt)
 			if err != nil {
-				return err
+				return withField(err, "ends_at")
 			}
 			if em <= sm {
-				return fmt.Errorf("%w: override ends_at must be after starts_at", ErrInvalid)
+				return invalidField("ends_at", "override ends_at must be after starts_at")
 			}
 			startDate, endDate = nil, nil
 		}

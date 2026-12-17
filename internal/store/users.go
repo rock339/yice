@@ -83,7 +83,7 @@ type APIToken struct {
 func normalizeUsername(u string) (string, error) {
 	u = strings.TrimSpace(u)
 	if len(u) < 2 || len(u) > 64 || strings.ContainsAny(u, " \t\r\n/@") {
-		return "", fmt.Errorf("%w: username must be 2..64 chars without spaces", ErrInvalid)
+		return "", invalidField("username", "username must be 2..64 chars without spaces")
 	}
 	return u, nil
 }
@@ -91,18 +91,18 @@ func normalizeUsername(u string) (string, error) {
 func normalizeEmail(email string) (string, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if len(email) < 3 || len(email) > 254 || strings.ContainsAny(email, " \t\r\n") {
-		return "", fmt.Errorf("%w: invalid email", ErrInvalid)
+		return "", invalidField("email", "invalid email")
 	}
 	at := strings.IndexByte(email, '@')
 	if at <= 0 || at == len(email)-1 || !strings.Contains(email[at+1:], ".") {
-		return "", fmt.Errorf("%w: invalid email", ErrInvalid)
+		return "", invalidField("email", "invalid email")
 	}
 	return email, nil
 }
 
 func validatePassword(pw string) error {
 	if len(pw) < MinPasswordLen || len(pw) > MaxPasswordLen {
-		return fmt.Errorf("%w: password must be %d..%d characters", ErrInvalid, MinPasswordLen, MaxPasswordLen)
+		return invalidField("password", "password must be %d..%d characters", MinPasswordLen, MaxPasswordLen)
 	}
 	return nil
 }
@@ -879,20 +879,20 @@ func (s *Store) RevokeOtherSessions(ctx context.Context, userID, keepSessionID s
 func (s *Store) CreateAPIToken(ctx context.Context, userID, name, scopes string, expiresInDays int) (string, *APIToken, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > 120 {
-		return "", nil, fmt.Errorf("%w: token name is required (max 120 chars)", ErrInvalid)
+		return "", nil, invalidField("name", "token name is required (max 120 chars)")
 	}
 	scopes = strings.ToLower(strings.TrimSpace(scopes))
 	if scopes == "" {
 		scopes = "write"
 	}
 	if scopes != "read" && scopes != "write" {
-		return "", nil, fmt.Errorf("%w: scopes must be read or write", ErrInvalid)
+		return "", nil, invalidField("scopes", "scopes must be read or write")
 	}
 	if expiresInDays == 0 {
 		expiresInDays = APITokenDefaultDays
 	}
 	if expiresInDays < 1 || expiresInDays > APITokenMaxDays {
-		return "", nil, fmt.Errorf("%w: expires_in_days must be 1..%d", ErrInvalid, APITokenMaxDays)
+		return "", nil, invalidField("expires_in_days", "expires_in_days must be 1..%d", APITokenMaxDays)
 	}
 	raw, err := randomToken(32)
 	if err != nil {

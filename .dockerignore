@@ -1,0 +1,10 @@
+.git
+.github
+clients
+docs
+data
+*.db
+*.db-wal
+*.db-shm
+*.yicebak
+.uploads

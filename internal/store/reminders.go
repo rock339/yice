@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,7 +21,7 @@ const (
 
 func validateReminder(ctx context.Context, tx dbTX, ownerID string, in *Reminder, isCreate bool) error {
 	if in.ItemID == "" {
-		return fmt.Errorf("%w: item_id is required", ErrInvalid)
+		return invalidField("item_id", "item_id is required")
 	}
 	row, err := loadItemRow(ctx, tx, ownerID, in.ItemID, false)
 	if err != nil {
@@ -29,32 +30,32 @@ func validateReminder(ctx context.Context, tx dbTX, ownerID string, in *Reminder
 	switch row.Type {
 	case TypeTodo, TypeEvent, TypeSubscription:
 	default:
-		return fmt.Errorf("%w: reminders are only supported for todo, event and subscription", ErrInvalid)
+		return invalidField("item_id", "reminders are only supported for todo, event and subscription")
 	}
 	if in.TriggerType == "" {
 		in.TriggerType = TriggerRelative
 	}
 	if in.TriggerType != TriggerRelative && in.TriggerType != TriggerClock {
-		return fmt.Errorf("%w: trigger_type must be relative or clock", ErrInvalid)
+		return invalidField("trigger_type", "trigger_type must be relative or clock")
 	}
 	if in.Anchor == "" {
 		in.Anchor = "start"
 	}
 	if in.Anchor != "start" && in.Anchor != "end" && in.Anchor != "due" {
-		return fmt.Errorf("%w: anchor must be start, end or due", ErrInvalid)
+		return invalidField("anchor", "anchor must be start, end or due")
 	}
 	if in.OffsetSec < 0 || in.OffsetSec > 31536000 {
-		return fmt.Errorf("%w: offset_sec out of range", ErrInvalid)
+		return invalidField("offset_sec", "offset_sec out of range")
 	}
 	if in.TriggerType == TriggerClock {
 		if in.TimeOfDay == nil || !validHHMM(*in.TimeOfDay) {
-			return fmt.Errorf("%w: clock reminder requires time_of_day HH:MM", ErrInvalid)
+			return invalidField("time_of_day", "clock reminder requires time_of_day HH:MM")
 		}
 	} else if in.TimeOfDay != nil && *in.TimeOfDay != "" && !validHHMM(*in.TimeOfDay) {
-		return fmt.Errorf("%w: time_of_day must be HH:MM", ErrInvalid)
+		return invalidField("time_of_day", "time_of_day must be HH:MM")
 	}
 	if in.ChannelsMask < 0 || in.ChannelsMask > (ChannelMaskSMTP|ChannelMaskBark) {
-		return fmt.Errorf("%w: channels_mask must be 0..3", ErrInvalid)
+		return invalidField("channels_mask", "channels_mask must be 0..3")
 	}
 	if isCreate {
 		in.Enabled = true
@@ -66,8 +67,9 @@ func validHHMM(s string) bool {
 	if len(s) != 5 || s[2] != ':' {
 		return false
 	}
-	var h, m int
-	if _, err := fmt.Sscanf(s, "%02d:%02d", &h, &m); err != nil {
+	h, errH := strconv.Atoi(s[:2])
+	m, errM := strconv.Atoi(s[3:])
+	if errH != nil || errM != nil {
 		return false
 	}
 	return h >= 0 && h < 24 && m >= 0 && m < 60
