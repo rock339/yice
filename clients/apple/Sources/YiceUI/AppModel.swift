@@ -1,25 +1,110 @@
 import Foundation
 import Combine
+#if canImport(Security)
+import Security
+#endif
 import YiceDomain
 import YiceStore
 import YiceSync
 import YiceProjection
 
-/// 服务配置的本地持久化（UserDefaults）。令牌存 Keychain 的强化留待后续，当前骨架阶段明确标注。
+/// 服务配置的本地持久化：
+/// - 非敏感字段（serverURL / clientKind / deviceName）写入 UserDefaults；
+/// - sessionToken / apiToken / csrfToken 只写 Keychain，且从配置 JSON 编码中排除。
 public enum ServiceConfigStore {
-    private static let key = "yice.service.config.v2"
+    private static let key = "yice.service.config.v3"
+    private static let legacyKey = "yice.service.config.v2"
+    private static let keychainService = "com.rock339.yice.tokens"
+    private static let sessionAccount = "sessionToken"
+    private static let apiAccount = "apiToken"
+    private static let csrfAccount = "csrfToken"
 
     public static func load() -> YiceServiceConfig {
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let config = try? JSONDecoder().decode(YiceServiceConfig.self, from: data) else {
-            return YiceServiceConfig()
+        var config = YiceServiceConfig()
+        if let data = UserDefaults.standard.data(forKey: key),
+           let stored = try? JSONDecoder().decode(YiceServiceConfig.self, from: data) {
+            config = stored
+        } else if let data = UserDefaults.standard.data(forKey: legacyKey),
+                  let legacy = try? JSONDecoder().decode(LegacyServiceConfig.self, from: data) {
+            // 迁移旧版 UserDefaults 中的令牌到 Keychain，并重写不含敏感字段的配置。
+            config = YiceServiceConfig(
+                serverURL: legacy.serverURL,
+                sessionToken: legacy.sessionToken,
+                apiToken: legacy.apiToken,
+                csrfToken: legacy.csrfToken,
+                clientKind: legacy.clientKind ?? .current,
+                deviceName: legacy.deviceName
+            )
+            save(config)
+            UserDefaults.standard.removeObject(forKey: legacyKey)
+            return config
         }
+        config.sessionToken = KeychainTokenStore.string(for: sessionAccount)
+        config.apiToken = KeychainTokenStore.string(for: apiAccount)
+        config.csrfToken = KeychainTokenStore.string(for: csrfAccount)
         return config
     }
 
     public static func save(_ config: YiceServiceConfig) {
-        guard let data = try? JSONEncoder().encode(config) else { return }
-        UserDefaults.standard.set(data, forKey: key)
+        if let data = try? JSONEncoder().encode(config) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+        KeychainTokenStore.set(config.sessionToken, for: sessionAccount)
+        KeychainTokenStore.set(config.apiToken, for: apiAccount)
+        KeychainTokenStore.set(config.csrfToken, for: csrfAccount)
+    }
+
+    private struct LegacyServiceConfig: Decodable {
+        var serverURL: URL?
+        var sessionToken: String?
+        var apiToken: String?
+        var csrfToken: String?
+        var clientKind: YiceClientKind?
+        var deviceName: String?
+    }
+
+    private enum KeychainTokenStore {
+        static func string(for account: String) -> String? {
+            #if canImport(Security)
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: keychainService,
+                kSecAttrAccount as String: account,
+                kSecReturnData as String: true,
+                kSecMatchLimit as String: kSecMatchLimitOne,
+            ]
+            var item: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &item)
+            guard status == errSecSuccess, let data = item as? Data else { return nil }
+            return String(data: data, encoding: .utf8)
+            #else
+            return nil
+            #endif
+        }
+
+        static func set(_ value: String?, for account: String) {
+            #if canImport(Security)
+            let baseQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: keychainService,
+                kSecAttrAccount as String: account,
+            ]
+            let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let trimmed, !trimmed.isEmpty {
+                let data = Data(trimmed.utf8)
+                let attributes: [String: Any] = [kSecValueData as String: data]
+                let updateStatus = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
+                if updateStatus == errSecItemNotFound {
+                    var addQuery = baseQuery
+                    addQuery[kSecValueData as String] = data
+                    addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                    _ = SecItemAdd(addQuery as CFDictionary, nil)
+                }
+            } else {
+                _ = SecItemDelete(baseQuery as CFDictionary)
+            }
+            #endif
+        }
     }
 }
 
@@ -308,9 +393,14 @@ public final class AppModel: ObservableObject {
     public func addTag(name: String) async -> YiceTag? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let tag = await store.addTag(name: trimmed)
-        await refresh()
-        return tag
+        do {
+            let tag = try await store.addTag(name: trimmed)
+            await refresh()
+            return tag
+        } catch {
+            alertMessage = error.localizedDescription
+            return nil
+        }
     }
 
     // MARK: - 图片附件

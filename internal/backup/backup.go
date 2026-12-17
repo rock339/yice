@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -186,10 +187,46 @@ func List(dir string) ([]*Bundle, error) {
 	return out, nil
 }
 
+// RestoreOptions controls restore safety checks.
+type RestoreOptions struct {
+	// Force allows restore even when the service lock cannot be acquired or
+	// stale WAL/SHM files remain. Caller must ensure no process is using the DB.
+	Force bool
+}
+
 // Restore validates a bundle, replaces dbPath atomically and restores
 // attachments. The caller must open the DB afterwards to revoke sessions/tokens
 // and write the restore audit event.
 func Restore(bundlePath, dbPath string) (*Manifest, error) {
+	return RestoreWithOptions(bundlePath, dbPath, RestoreOptions{})
+}
+
+// RestoreWithOptions performs a hard service-stopped check before replacing the
+// database: it must acquire the exclusive instance lock held by yice serve.
+func RestoreWithOptions(bundlePath, dbPath string, opts RestoreOptions) (*Manifest, error) {
+	var lock *InstanceLock
+	if !opts.Force {
+		var err error
+		lock, err = AcquireInstanceLock(dbPath)
+		if err != nil {
+			if errors.Is(err, ErrServiceRunning) {
+				return nil, fmt.Errorf("%w: stop the service before restoring, or pass --force to override", err)
+			}
+			return nil, err
+		}
+		defer lock.Close()
+		for _, suffix := range []string{"-wal", "-shm"} {
+			if _, err := os.Stat(dbPath + suffix); err == nil {
+				return nil, fmt.Errorf("%w: existing %s file found; cannot confirm the service is stopped (use --force to override)", ErrServiceRunning, dbPath+suffix)
+			}
+		}
+	} else {
+		// Best effort: if no other process holds the lock, still hold it during restore.
+		if l, err := AcquireInstanceLock(dbPath); err == nil {
+			lock = l
+			defer lock.Close()
+		}
+	}
 	zr, err := zip.OpenReader(bundlePath)
 	if err != nil {
 		return nil, err

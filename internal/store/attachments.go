@@ -1,29 +1,78 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
 	"os"
 	"path/filepath"
 	"strings"
+
+	_ "golang.org/x/image/webp"
 
 	"yice/internal/auth"
 )
 
 const MaxAttachmentBytes = 10 << 20
 
+// MaxAttachmentPixels bounds decoded image dimensions to avoid decompression bombs.
+const MaxAttachmentPixels = 100_000_000
+
 func (s *Store) AttachmentsDir() string {
 	return filepath.Join(s.Dir, "attachments")
 }
 
-func (s *Store) CreateAttachment(ctx context.Context, ownerID, itemID, fileName, mimeType string, data []byte, width, height *int) (*Attachment, error) {
+// DetectImageMime fully decodes the image and returns the detected MIME type and
+// dimensions. Only PNG, JPEG and WebP are accepted; SVG, HTML and malformed
+// content are rejected regardless of the client-declared Content-Type.
+func DetectImageMime(data []byte) (string, int, int, error) {
+	if len(data) == 0 {
+		return "", 0, 0, fmt.Errorf("%w: attachment must not be empty", ErrInvalid)
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return "", 0, 0, fmt.Errorf("%w: unsupported or corrupt image", ErrInvalid)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > MaxAttachmentPixels {
+		return "", 0, 0, fmt.Errorf("%w: invalid image dimensions", ErrInvalid)
+	}
+	img, decodedFormat, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return "", 0, 0, fmt.Errorf("%w: image could not be fully decoded", ErrInvalid)
+	}
+	if decodedFormat != format {
+		return "", 0, 0, fmt.Errorf("%w: image format changed during decode", ErrInvalid)
+	}
+	var mime string
+	switch format {
+	case "png":
+		mime = "image/png"
+	case "jpeg":
+		mime = "image/jpeg"
+	case "webp":
+		mime = "image/webp"
+	default:
+		return "", 0, 0, fmt.Errorf("%w: only PNG, JPEG and WebP images are supported", ErrInvalid)
+	}
+	bounds := img.Bounds()
+	if bounds.Dx() <= 0 || bounds.Dy() <= 0 {
+		return "", 0, 0, fmt.Errorf("%w: invalid image bounds", ErrInvalid)
+	}
+	return mime, cfg.Width, cfg.Height, nil
+}
+
+func (s *Store) CreateAttachment(ctx context.Context, ownerID, itemID, fileName string, data []byte) (*Attachment, error) {
 	if len(data) == 0 || len(data) > MaxAttachmentBytes {
 		return nil, fmt.Errorf("%w: attachment must be 1 byte..10 MiB", ErrInvalid)
 	}
-	if !strings.HasPrefix(strings.ToLower(mimeType), "image/") {
-		return nil, fmt.Errorf("%w: only image attachments are supported", ErrInvalid)
+	mimeType, width, height, err := DetectImageMime(data)
+	if err != nil {
+		return nil, err
 	}
 	fileName = strings.TrimSpace(filepath.Base(fileName))
 	if fileName == "" || fileName == "." || fileName == "/" {
@@ -51,10 +100,11 @@ func (s *Store) CreateAttachment(ctx context.Context, ownerID, itemID, fileName,
 		}
 	}
 	now := Now()
+	w, h := width, height
 	a := &Attachment{
 		ID: auth.NewUUIDv7(), OwnerID: ownerID, ItemID: itemID, Kind: "image",
 		FileName: truncTo(fileName, 200), Mime: mimeType, SizeBytes: int64(len(data)),
-		SHA256: sum, StorageKey: storageKey, Width: width, Height: height, CreatedAt: now, Rev: 1,
+		SHA256: sum, StorageKey: storageKey, Width: &w, Height: &h, CreatedAt: now, Rev: 1,
 	}
 	err = s.Tx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO yice_attachments(id,owner_id,item_id,kind,file_name,mime,size_bytes,sha256,storage_key,width,height,created_at,rev)

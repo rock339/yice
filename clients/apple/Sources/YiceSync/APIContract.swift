@@ -51,6 +51,30 @@ public struct YiceServiceConfig: Codable, Hashable, Sendable {
         self.deviceName = deviceName
     }
 
+    /// 敏感字段（sessionToken / apiToken / csrfToken）必须存 Keychain，不能进入 UserDefaults JSON。
+    private enum CodingKeys: String, CodingKey {
+        case serverURL
+        case clientKind
+        case deviceName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        serverURL = try container.decodeIfPresent(URL.self, forKey: .serverURL)
+        clientKind = try container.decodeIfPresent(YiceClientKind.self, forKey: .clientKind) ?? .current
+        deviceName = try container.decodeIfPresent(String.self, forKey: .deviceName)
+        sessionToken = nil
+        apiToken = nil
+        csrfToken = nil
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(serverURL, forKey: .serverURL)
+        try container.encode(clientKind, forKey: .clientKind)
+        try container.encodeIfPresent(deviceName, forKey: .deviceName)
+    }
+
     public var bearerToken: String? {
         if let sessionToken, !sessionToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return sessionToken

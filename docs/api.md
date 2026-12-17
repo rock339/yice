@@ -221,7 +221,8 @@ Cookie 会话写操作必须携带 `X-CSRF-Token`（值来自登录/me 响应）
 ### 4.8 附件（v1 Top5 M7）
 
 - `GET /attachments?item_id=`、`GET /attachments/{id}`、`GET /attachments/{id}/file`（原图流）
-- `POST /attachments`：`multipart/form-data`，字段 `item_id`、`file`（仅 `image/*`，≤10 MiB）、可选 `width`/`height`；文件按 sha256 去重存入 `<data-dir>/attachments/`，元数据写 `yice_attachments` 并进 change_log
+- `POST /attachments`：`multipart/form-data`，字段 `item_id`、`file`（≤10 MiB）；服务端按真实文件内容完整解码校验，仅接受 PNG/JPEG/WebP，拒绝 SVG 与无法确定类型的文件；`mime` 与 `width`/`height` 存服务端检测值，不信任客户端声明；文件按 sha256 去重存入 `<data-dir>/attachments/`，元数据写 `yice_attachments` 并进 change_log
+- `GET /attachments/{id}/file` 响应头固定带 `Content-Disposition: attachment`、`Content-Security-Policy: default-src 'none'; sandbox`、`X-Content-Type-Options: nosniff`，`Content-Type` 为服务端检测出的真实类型
 - `DELETE /attachments/{id}`（软删元数据，文件按 sha256 保留）
 
 ## 5. 日历投影 `yice_occurrences`

@@ -55,6 +55,8 @@ public actor AttachmentStore {
         do {
             try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
             try data.write(to: fileURL, options: .atomic)
+            Self.applyDataProtection(to: fileURL)
+            Self.applyDataProtection(to: directoryURL)
         } catch {
             throw AttachmentStoreError.writeFailed(error.localizedDescription)
         }
@@ -123,9 +125,20 @@ public actor AttachmentStore {
             try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
             let data = try JSONEncoder().encode(Array(index.values))
             try data.write(to: indexURL, options: .atomic)
+            Self.applyDataProtection(to: indexURL)
+            Self.applyDataProtection(to: directoryURL)
         } catch {
             // 索引写失败不阻断 UI，下一次保存会重试。
         }
+    }
+
+    private static func applyDataProtection(to url: URL) {
+        #if canImport(Darwin)
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.complete],
+            ofItemAtPath: url.path
+        )
+        #endif
     }
 
     private static func fileExtension(for mediaType: String, filename: String) -> String {

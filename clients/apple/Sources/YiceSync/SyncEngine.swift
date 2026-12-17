@@ -157,7 +157,7 @@ public actor SyncEngine {
     private func bootstrap(client: YiceAPIClient, report: inout SyncReport) async throws {
         let response = try await client.bootstrap()
         let mapped = mapBootstrapEntities(response.entities)
-        let result = await store.applyBootstrap(
+        let result = try await store.applyBootstrap(
             entries: mapped.entries,
             records: mapped.records,
             cursor: response.cursor,
@@ -179,21 +179,21 @@ public actor SyncEngine {
             key = storedKey
         } else {
             key = "yice-push-" + UUID().uuidString.lowercased()
-            await store.setPendingPushKey(key)
+            try await store.setPendingPushKey(key)
         }
         report.pushed += mutations.count
 
         let response: SyncPushResponse
         do {
             response = try await client.push(SyncPushRequest(mutations: mutations), idempotencyKey: key)
-        } catch {
+        } catch let transportError {
             let opIDs = Set(pending.map { $0.opID })
-            let message = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
-            await store.markOutboxTransportFailure(opIDs: opIDs, error: message)
-            throw error
+            let message = (transportError as? LocalizedError)?.errorDescription ?? String(describing: transportError)
+            try await store.markOutboxTransportFailure(opIDs: opIDs, error: message)
+            throw transportError
         }
 
-        await store.setProjectionEpoch(response.projectionEpoch)
+        try await store.setProjectionEpoch(response.projectionEpoch)
         report.projectionEpoch = response.projectionEpoch
 
         let byOpID = Dictionary(uniqueKeysWithValues: pending.map { ($0.opID, $0) })
@@ -208,14 +208,14 @@ public actor SyncEngine {
                 handled.append((result.opID, mutation.entryID, result.rev))
                 report.applied += 1
             case .conflict:
-                await store.markOutboxConflict(
+                try await store.markOutboxConflict(
                     opID: result.opID,
                     current: result.current,
                     message: result.error ?? YiceErrorCode.versionConflict.rawValue
                 )
                 report.conflicts += 1
             case .rejected:
-                await store.markOutboxRejected(
+                try await store.markOutboxRejected(
                     opID: result.opID,
                     error: result.error ?? "rejected"
                 )
@@ -226,22 +226,22 @@ public actor SyncEngine {
         // applied 的条目先回填 rev，再统一清理 outbox。
         for item in handled {
             if mutationKind(pending, opID: item.opID) == "item", let rev = item.rev {
-                await store.applyServerRev(entryID: item.entryID, rev: rev)
+                try await store.applyServerRev(entryID: item.entryID, rev: rev)
             }
         }
         if !handled.isEmpty {
-            await store.acknowledgeApplied(opIDs: Set(handled.map { $0.opID }))
+            try await store.acknowledgeApplied(opIDs: Set(handled.map { $0.opID }))
         }
 
         // 服务端漏返回结果的 op 按传输失败处理，保留 pending 等待下次重试。
         let missing = pending.map { $0.opID }.filter { !seen.contains($0) }
         if !missing.isEmpty {
-            await store.markOutboxTransportFailure(
+            try await store.markOutboxTransportFailure(
                 opIDs: Set(missing),
                 error: "服务端未返回该 op_id 的结果"
             )
             // 已处理项已移出 outbox，下一批请求体与本次不同，需换新的 Idempotency-Key。
-            await store.setPendingPushKey(nil)
+            try await store.setPendingPushKey(nil)
         }
     }
 
@@ -314,7 +314,7 @@ public actor SyncEngine {
 
             let mapped = mapChanges(response.changes)
             let nextCursor = response.nextCursor ?? cursor
-            let applied = await store.applySyncPull(
+            let applied = try await store.applySyncPull(
                 entries: mapped.entries,
                 deletedEntrySourceIDs: mapped.deletedEntrySourceIDs,
                 records: mapped.records,

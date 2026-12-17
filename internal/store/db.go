@@ -87,6 +87,9 @@ func (s *Store) migrate() error {
 	if _, err := s.DB.Exec(schemaSQL); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
+	// Add idempotency status column for existing databases created before
+	// processing/completed states were introduced.
+	_, _ = s.DB.Exec(`ALTER TABLE yice_idempotency ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'`)
 	// Best-effort FTS5 trigram index; fall back to LIKE when unavailable.
 	if _, err := s.DB.Exec(`CREATE VIRTUAL TABLE IF NOT EXISTS yice_items_fts USING fts5(title, body_md, tokenize='trigram')`); err == nil {
 		s.FTS5 = true

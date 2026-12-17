@@ -2,9 +2,10 @@ package api
 
 import (
 	"errors"
+	"io"
+	"mime"
 	"net/http"
 	"os"
-	"strconv"
 	"time"
 
 	"yice/internal/store"
@@ -34,29 +35,16 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	defer file.Close()
-	buf := make([]byte, store.MaxAttachmentBytes+1)
-	n, _ := file.Read(buf)
-	if n > store.MaxAttachmentBytes {
+	buf, err := io.ReadAll(io.LimitReader(file, store.MaxAttachmentBytes+1))
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid_request", "failed to read uploaded file", nil)
+		return
+	}
+	if len(buf) > store.MaxAttachmentBytes {
 		writeError(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "attachment exceeds 10 MiB", nil)
 		return
 	}
-	buf = buf[:n]
-	var width, height *int
-	if v := r.FormValue("width"); v != "" {
-		if x, err := strconv.Atoi(v); err == nil && x > 0 {
-			width = &x
-		}
-	}
-	if v := r.FormValue("height"); v != "" {
-		if x, err := strconv.Atoi(v); err == nil && x > 0 {
-			height = &x
-		}
-	}
-	mime := hdr.Header.Get("Content-Type")
-	if mime == "" || mime == "application/octet-stream" {
-		mime = http.DetectContentType(buf)
-	}
-	out, err := s.Store.CreateAttachment(r.Context(), info.User.ID, itemID, hdr.Filename, mime, buf, width, height)
+	out, err := s.Store.CreateAttachment(r.Context(), info.User.ID, itemID, hdr.Filename, buf)
 	if err != nil {
 		writeStoreErr(w, r, err)
 		return
@@ -94,6 +82,13 @@ func (s *Server) handleAttachmentFile(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	w.Header().Set("Content-Type", a.Mime)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": a.FileName})
+	if disposition == "" {
+		disposition = "attachment"
+	}
+	w.Header().Set("Content-Disposition", disposition)
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	http.ServeContent(w, r, a.FileName, time.Now(), f)
 }

@@ -126,7 +126,7 @@ func usage() {
   yice admin reset-password --username NAME [--password NEW]   宿主机兜底重置密码
   yice admin enable --username NAME                       启用已停用账户
   yice backup create --to DIR                             创建整实例备份包 (.yicebak)
-  yice backup restore FILE                                从备份包恢复（先停服务）
+  yice backup restore FILE [--force]                      从备份包恢复（先停服务；--force 跳过停服检查）
   yice version
 `)
 }
@@ -138,6 +138,21 @@ func runServe(args []string, logger *log.Logger) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	dbPath := cf.resolvedDB()
+	if cf.dbPath == "" {
+		if err := os.MkdirAll(cf.dataDir, 0o700); err != nil {
+			return fmt.Errorf("create data dir: %w", err)
+		}
+	} else if dir := filepath.Dir(dbPath); dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("create data dir: %w", err)
+		}
+	}
+	instanceLock, err := backup.AcquireInstanceLock(dbPath)
+	if err != nil {
+		return fmt.Errorf("acquire instance lock: %w", err)
+	}
+	defer instanceLock.Close()
 	st, err := openStore(&cf)
 	if err != nil {
 		return err
@@ -384,6 +399,7 @@ func runBackup(args []string) error {
 		fs := flag.NewFlagSet("backup restore", flag.ContinueOnError)
 		var cf commonFlags
 		cf.bind(fs, false)
+		force := fs.Bool("force", false, "force restore even if the service lock or WAL/SHM files remain")
 		// Allow flags both before and after the bundle path (Go's flag package
 		// stops at the first positional argument).
 		if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
@@ -393,7 +409,7 @@ func runBackup(args []string) error {
 			return err
 		}
 		if fs.NArg() < 1 {
-			return errors.New("usage: yice backup restore <file> [--data-dir DIR] [--db PATH]")
+			return errors.New("usage: yice backup restore <file> [--data-dir DIR] [--db PATH] [--force]")
 		}
 		bundlePath := fs.Arg(0)
 		if cf.dbPath == "" {
@@ -402,15 +418,10 @@ func runBackup(args []string) error {
 			}
 		}
 		dbPath := cf.resolvedDB()
-		// If the database exists, refuse unless the service is stopped (SQLite lock check).
-		if _, err := os.Stat(dbPath); err == nil {
-			for _, suffix := range []string{"-wal", "-shm"} {
-				if _, err := os.Stat(dbPath + suffix); err == nil {
-					fmt.Fprintln(os.Stderr, "warning: existing -wal/-shm files found; make sure yice is stopped before restoring")
-				}
-			}
+		if *force {
+			fmt.Fprintln(os.Stderr, "warning: --force set; skipping service-stopped safety check")
 		}
-		manifest, err := backup.Restore(bundlePath, dbPath)
+		manifest, err := backup.RestoreWithOptions(bundlePath, dbPath, backup.RestoreOptions{Force: *force})
 		if err != nil {
 			return err
 		}

@@ -300,6 +300,7 @@ CREATE TABLE IF NOT EXISTS yice_idempotency (
   response_status INTEGER NOT NULL,
   response_body TEXT NOT NULL,
   expires_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'completed',
   PRIMARY KEY(owner_id, key, route)
 );
 

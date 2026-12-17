@@ -94,11 +94,13 @@ public struct UndoResult: Sendable {
 public enum LocalStoreError: Error, LocalizedError, Equatable {
     case entryNotFound(String)
     case emptyUndoStack
+    case persistFailed(String)
 
     public var errorDescription: String? {
         switch self {
         case .entryNotFound(let id): return "条目不存在：\(id)"
         case .emptyUndoStack: return "没有可撤销的操作"
+        case .persistFailed(let reason): return "本地数据写入失败：\(reason)"
         }
     }
 }
@@ -303,6 +305,7 @@ public actor LocalStore {
     @discardableResult
     public func create(_ entry: Entry, undoLabel: String? = nil) throws -> Entry {
         loadIfNeeded()
+        let previous = state
         pushUndo(label: undoLabel ?? "新建\(entry.kind.displayName)")
         var stored = entry
         stored.updatedAt = stored.updatedAt > stored.createdAt ? stored.updatedAt : stored.createdAt
@@ -317,7 +320,12 @@ public actor LocalStore {
             baseRev: nil,
             data: nil
         )
-        persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
         return stored
     }
 
@@ -328,6 +336,7 @@ public actor LocalStore {
             pushUndo(label: undoLabel ?? "更新\(entry.kind.displayName)")
         }
         let existing = state.entries.first { $0.id == entry.id && $0.deletedAt == nil }
+        let previous = state
         var stored = entry
         if fromRemote {
             stored.syncState = .synced
@@ -346,7 +355,14 @@ public actor LocalStore {
         }
         state.entries.removeAll { $0.id == stored.id }
         state.entries.append(stored)
-        if !fromRemote { persist() }
+        if !fromRemote {
+            do {
+                try persist()
+            } catch {
+                state = previous
+                throw error
+            }
+        }
         return stored
     }
 
@@ -355,6 +371,7 @@ public actor LocalStore {
         guard let existing = state.entries.first(where: { $0.id == id }) else {
             throw LocalStoreError.entryNotFound(id)
         }
+        let previous = state
         pushUndo(label: undoLabel ?? "删除\(existing.kind.displayName)")
         state.entries.removeAll { $0.id == id }
         recordTombstone(for: existing, at: Date())
@@ -366,7 +383,12 @@ public actor LocalStore {
             baseRev: existing.rev,
             data: nil
         )
-        persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
     }
 
     @discardableResult
@@ -375,6 +397,7 @@ public actor LocalStore {
         let idSet = Set(ids)
         let targets = state.entries.filter { idSet.contains($0.id) && $0.deletedAt == nil }
         guard !targets.isEmpty else { return 0 }
+        let previous = state
         pushUndo(label: batchLabel(operation, count: targets.count))
         let now = Date()
         var affected = 0
@@ -441,7 +464,12 @@ public actor LocalStore {
             }
         }
         if affected > 0 {
-            persist()
+            do {
+                try persist()
+            } catch {
+                state = previous
+                throw error
+            }
         } else {
             undoSlot = nil
         }
@@ -455,9 +483,15 @@ public actor LocalStore {
         guard let slot = undoSlot else {
             throw LocalStoreError.emptyUndoStack
         }
+        let previous = state
         state = slot.state
         undoSlot = nil
-        persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
         return UndoResult(label: slot.label, entries: allEntries())
     }
 
@@ -466,15 +500,21 @@ public actor LocalStore {
     }
 
     @discardableResult
-    public func addTag(name: String, colorHex: String = "#1688f8") -> YiceTag {
+    public func addTag(name: String, colorHex: String = "#1688f8") throws -> YiceTag {
         loadIfNeeded()
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if let existing = state.tags.first(where: { $0.name == trimmed }) {
             return existing
         }
+        let previous = state
         let tag = YiceTag(name: trimmed, colorHex: colorHex)
         state.tags.append(tag)
-        persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
         return tag
     }
 
@@ -486,8 +526,9 @@ public actor LocalStore {
         operation: OutboxMutation.Operation,
         baseRev: Int64? = nil,
         data: JSONValue? = nil
-    ) -> OutboxMutation {
+    ) throws -> OutboxMutation {
         loadIfNeeded()
+        let previous = state
         let mutation = enqueue(
             operation,
             entityKind: entityKind,
@@ -496,13 +537,19 @@ public actor LocalStore {
             baseRev: baseRev,
             data: data
         )
-        persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
         return mutation
     }
 
     // MARK: - 同步提交
 
     /// 应用增量拉取结果：条目、墓碑、原始同步记录、游标与 projection_epoch 在一次调用内提交。
+    /// 只有落盘成功才推进游标；写入失败会回滚内存状态并抛出错误。
     @discardableResult
     public func applySyncPull(
         entries remoteEntries: [Entry],
@@ -510,8 +557,9 @@ public actor LocalStore {
         records: [SyncRecord],
         cursor: Int64,
         projectionEpoch: Int64
-    ) -> (upserted: Int, deleted: Int) {
+    ) throws -> (upserted: Int, deleted: Int) {
         loadIfNeeded()
+        let previous = state
         let result = applyEntries(remoteEntries, deletedSourceIDs: deletedEntrySourceIDs)
         for record in records {
             state.syncRecords[record.key] = record
@@ -520,7 +568,12 @@ public actor LocalStore {
         if projectionEpoch != state.projectionEpoch {
             state.projectionEpoch = projectionEpoch
         }
-        persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
         return result
     }
 
@@ -529,10 +582,16 @@ public actor LocalStore {
     public func applyRemoteChanges(
         entries remoteEntries: [Entry],
         deletedSourceIDs: [String]
-    ) -> (upserted: Int, deleted: Int) {
+    ) throws -> (upserted: Int, deleted: Int) {
         loadIfNeeded()
+        let previous = state
         let result = applyEntries(remoteEntries, deletedSourceIDs: deletedSourceIDs)
-        persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
         return result
     }
 
@@ -543,8 +602,9 @@ public actor LocalStore {
         records: [SyncRecord],
         cursor: Int64,
         projectionEpoch: Int64
-    ) -> (upserted: Int, deleted: Int) {
+    ) throws -> (upserted: Int, deleted: Int) {
         loadIfNeeded()
+        let previous = state
         let pendingIDs = Set(state.outbox.map { $0.entryID })
         let localDrafts = state.entries.filter { pendingIDs.contains($0.id) }
         let draftByID = Dictionary(uniqueKeysWithValues: localDrafts.map { ($0.id, $0) })
@@ -573,13 +633,19 @@ public actor LocalStore {
         }
         state.syncCursorValue = cursor
         state.projectionEpoch = projectionEpoch
-        persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
         return (upserted, 0)
     }
 
     /// 推送结果 applied：移除 outbox 并回填 rev、标记已同步。
-    public func acknowledgeApplied(opIDs: Set<String>) {
+    public func acknowledgeApplied(opIDs: Set<String>) throws {
         loadIfNeeded()
+        let previous = state
         let applied = state.outbox.filter { opIDs.contains($0.opID) }
         let appliedEntryIDs = Set(applied.compactMap { $0.entryID.isEmpty ? nil : $0.entryID })
         state.outbox.removeAll { opIDs.contains($0.opID) }
@@ -591,22 +657,34 @@ public actor LocalStore {
         if state.outbox.allSatisfy({ $0.status != .pending }) {
             state.pendingPushIdempotencyKey = nil
         }
-        persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
     }
 
     /// 用服务端返回的 rev 更新本地条目（applied 结果里带 `rev`）。
-    public func applyServerRev(entryID: String, rev: Int64) {
+    public func applyServerRev(entryID: String, rev: Int64) throws {
         loadIfNeeded()
+        let previous = state
         if let index = state.entries.firstIndex(where: { $0.id == entryID }) {
             state.entries[index].rev = rev
             state.entries[index].syncState = .synced
         }
-        persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
     }
 
-    public func markOutboxConflict(opID: String, current: JSONValue?, message: String?) {
+    public func markOutboxConflict(opID: String, current: JSONValue?, message: String?) throws {
         loadIfNeeded()
         guard let index = state.outbox.firstIndex(where: { $0.opID == opID }) else { return }
+        let previous = state
         state.outbox[index].status = .conflict
         state.outbox[index].lastError = message
         // 该批次请求体已变化（pending 集合缩小），下次重试必须使用新的幂等键。
@@ -634,12 +712,18 @@ public actor LocalStore {
                 message: message
             ))
         }
-        persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
     }
 
-    public func markOutboxRejected(opID: String, error: String) {
+    public func markOutboxRejected(opID: String, error: String) throws {
         loadIfNeeded()
         guard let index = state.outbox.firstIndex(where: { $0.opID == opID }) else { return }
+        let previous = state
         state.outbox[index].status = .rejected
         state.outbox[index].lastError = error
         state.pendingPushIdempotencyKey = nil
@@ -648,12 +732,18 @@ public actor LocalStore {
            let entryIndex = state.entries.firstIndex(where: { $0.id == mutation.entryID }) {
             state.entries[entryIndex].syncState = .failed
         }
-        persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
     }
 
     /// 传输/HTTP 层失败：保留 pending 以便重试，记录尝试次数与错误。
-    public func markOutboxTransportFailure(opIDs: Set<String>, error: String) {
+    public func markOutboxTransportFailure(opIDs: Set<String>, error: String) throws {
         loadIfNeeded()
+        let previous = state
         for index in state.outbox.indices where opIDs.contains(state.outbox[index].opID) {
             state.outbox[index].attempts += 1
             state.outbox[index].lastError = error
@@ -664,40 +754,76 @@ public actor LocalStore {
                 state.entries[index].syncState = .failed
             }
         }
-        persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
     }
 
-    public func setPendingPushKey(_ key: String?) {
+    public func setPendingPushKey(_ key: String?) throws {
         loadIfNeeded()
+        let previous = state
         state.pendingPushIdempotencyKey = key
-        persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
     }
 
-    public func setProjectionEpoch(_ epoch: Int64) {
+    public func setProjectionEpoch(_ epoch: Int64) throws {
         loadIfNeeded()
         guard epoch != state.projectionEpoch else { return }
+        let previous = state
         state.projectionEpoch = epoch
-        persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
     }
 
-    public func resolveConflict(opID: String, adoptServer: Bool) {
+    public func resolveConflict(opID: String, adoptServer: Bool) throws {
         loadIfNeeded()
         guard let conflictIndex = state.conflicts.firstIndex(where: { $0.opID == opID }) else { return }
+        let previous = state
         let conflict = state.conflicts.remove(at: conflictIndex)
-        if adoptServer, conflict.entityKind == "item", conflict.current != nil {
-            state.entries.removeAll { $0.id == conflict.entityID }
+        if adoptServer {
+            // 明确选择服务端版本：放弃本地草稿与 outbox 保护，允许后续远端更新覆盖。
             state.outbox.removeAll { $0.opID == opID }
-        } else {
-            // 保留本地草稿：冲突项恢复为 pending，等待重新基于新 rev 推送。
-            if let index = state.outbox.firstIndex(where: { $0.opID == opID }) {
-                state.outbox[index].status = .pending
-                state.outbox[index].lastError = nil
+            if conflict.entityKind == "item" {
+                state.entries.removeAll { $0.id == conflict.entityID }
             }
-            if let index = state.entries.firstIndex(where: { $0.id == conflict.entityID }) {
-                state.entries[index].syncState = .pending
+        } else if let mutationIndex = state.outbox.firstIndex(where: { $0.opID == opID }) {
+            // 保留本地版本：从 mutation 快照恢复本地条目，再恢复为 pending 等待重推。
+            let mutation = state.outbox[mutationIndex]
+            if mutation.entityKind == "item" {
+                if mutation.operation == .delete {
+                    state.entries.removeAll { $0.id == mutation.entryID }
+                } else if let snapshot = mutation.entry {
+                    state.entries.removeAll { $0.id == snapshot.id }
+                    var restored = snapshot
+                    restored.syncState = .pending
+                    state.entries.append(restored)
+                } else if let index = state.entries.firstIndex(where: { $0.id == mutation.entryID }) {
+                    state.entries[index].syncState = .pending
+                }
             }
+            state.outbox[mutationIndex].status = .pending
+            state.outbox[mutationIndex].lastError = nil
+        } else if let index = state.entries.firstIndex(where: { $0.id == conflict.entityID }) {
+            state.entries[index].syncState = .pending
         }
-        persist()
+        do {
+            try persist()
+        } catch {
+            state = previous
+            throw error
+        }
     }
 
     public func snapshot() -> StorePersistedState {
@@ -708,10 +834,12 @@ public actor LocalStore {
     // MARK: - 私有
 
     private func applyEntries(_ remoteEntries: [Entry], deletedSourceIDs: [String]) -> (upserted: Int, deleted: Int) {
-        let pendingIDs = Set(state.outbox.filter { $0.status == .pending }.map { $0.entryID })
+        // 所有未确认 applied 的 outbox 变更（pending / conflict / rejected）都保护本地草稿，
+        // 只有 resolveConflict(adoptServer: true) 移除 outbox 后才允许远端覆盖。
+        let protectedIDs = Set(state.outbox.map { $0.entryID })
         var upserted = 0
         for remote in remoteEntries {
-            if pendingIDs.contains(remote.id) { continue }
+            if protectedIDs.contains(remote.id) { continue }
             var stored = remote
             stored.syncState = .synced
             if let index = state.entries.firstIndex(where: { $0.id == stored.id }) {
@@ -724,6 +852,7 @@ public actor LocalStore {
         var deleted = 0
         for sourceID in Set(deletedSourceIDs) {
             let entryID = Entry.makeID(service: .yice, rawID: sourceID)
+            if protectedIDs.contains(entryID) { continue }
             if let index = state.entries.firstIndex(where: { $0.id == entryID }) {
                 let removed = state.entries.remove(at: index)
                 if !state.tombstones.contains(where: { $0.sourceID == removed.sourceID }) {
@@ -762,7 +891,7 @@ public actor LocalStore {
             entityKind: entityKind,
             operation: operation,
             baseRev: baseRev,
-            entry: operation == .upsert ? entry : nil,
+            entry: entry,
             data: data
         )
         state.outbox.removeAll { $0.entryID == entityID && $0.entityKind == entityKind }
@@ -801,11 +930,11 @@ public actor LocalStore {
                 try? fm.moveItem(at: fileURL, to: backup)
             }
         } else if !state.entries.isEmpty {
-            persist()
+            try? persist()
         }
     }
 
-    private func persist() {
+    private func persist() throws {
         let fm = FileManager.default
         let directory = fileURL.deletingLastPathComponent()
         do {
@@ -814,8 +943,19 @@ public actor LocalStore {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(state)
             try data.write(to: fileURL, options: .atomic)
+            Self.applyDataProtection(to: fileURL)
+            Self.applyDataProtection(to: directory)
         } catch {
-            // 持久化失败时保留内存态；上层可在下次写入重试。
+            throw LocalStoreError.persistFailed(error.localizedDescription)
         }
+    }
+
+    private static func applyDataProtection(to url: URL) {
+        #if canImport(Darwin)
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.complete],
+            ofItemAtPath: url.path
+        )
+        #endif
     }
 }

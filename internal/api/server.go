@@ -557,7 +557,15 @@ func (s *Server) audit(r *http.Request, info *AuthInfo, action, targetType, targ
 
 // idempotent wraps create/batch endpoints requiring Idempotency-Key and caches
 // successful responses for 30 days (account + key + route + request hash).
+// The key is atomically claimed in yice_idempotency (processing) before the
+// business handler runs; concurrent duplicate requests wait for the completed
+// result instead of executing the handler twice.
 func (s *Server) idempotent(next http.HandlerFunc) http.HandlerFunc {
+	const (
+		processingTTL = 5 * time.Minute
+		completedTTL  = 30 * 24 * time.Hour
+		waitTimeout   = 10 * time.Second
+	)
 	return func(w http.ResponseWriter, r *http.Request) {
 		info := authFrom(r)
 		if info == nil || info.User == nil {
@@ -576,25 +584,61 @@ func (s *Server) idempotent(next http.HandlerFunc) http.HandlerFunc {
 		}
 		hash := store.SHA256Hex(body)
 		route := r.Method + " " + r.URL.Path
-		if rec, err := s.Store.GetIdempotency(r.Context(), info.User.ID, key, route); err == nil {
-			if rec.RequestHash != hash {
+		deadline := time.Now().Add(waitTimeout)
+		for {
+			claim, err := s.Store.ClaimIdempotency(r.Context(), info.User.ID, key, route, hash, processingTTL)
+			if err != nil {
+				writeError(w, r, http.StatusInternalServerError, "internal_error", "idempotency claim failed", nil)
+				return
+			}
+			if claim.RequestHashMismatch {
 				writeError(w, r, http.StatusConflict, "idempotency_conflict", "Idempotency-Key reused with a different request body", nil)
 				return
 			}
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.Header().Set("X-Idempotency-Replayed", "true")
-			w.WriteHeader(rec.Status)
-			_, _ = io.WriteString(w, rec.Body)
-			return
-		} else if !errors.Is(err, store.ErrNotFound) {
-			writeError(w, r, http.StatusInternalServerError, "internal_error", "idempotency lookup failed", nil)
-			return
+			if claim.Acquired {
+				break
+			}
+			if claim.Existing != nil && claim.Existing.RequestHash != hash {
+				writeError(w, r, http.StatusConflict, "idempotency_conflict", "Idempotency-Key reused with a different request body", nil)
+				return
+			}
+			if claim.Existing != nil && !claim.Processing && claim.Existing.State == "completed" {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("X-Idempotency-Replayed", "true")
+				w.WriteHeader(claim.Existing.Status)
+				_, _ = io.WriteString(w, claim.Existing.Body)
+				return
+			}
+			if time.Now().After(deadline) || r.Context().Err() != nil {
+				writeError(w, r, http.StatusConflict, "conflict", "request with the same Idempotency-Key is still processing", nil)
+				return
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
 		}
+
+		finished := false
+		defer func() {
+			if !finished {
+				_ = s.Store.ReleaseIdempotency(context.Background(), info.User.ID, key, route, hash)
+			}
+		}()
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		recw := &responseCapture{w: w, status: 200, buf: &bytes.Buffer{}}
 		next(recw, r)
 		if recw.status >= 200 && recw.status < 300 {
-			_ = s.Store.PutIdempotency(r.Context(), info.User.ID, key, route, hash, recw.status, recw.buf.Bytes(), 30*24*time.Hour)
+			if err := s.Store.CompleteIdempotency(r.Context(), info.User.ID, key, route, hash, recw.status, recw.buf.Bytes(), completedTTL); err != nil {
+				s.Logger.Printf("idempotency complete failed: %v", err)
+				_ = s.Store.ReleaseIdempotency(context.Background(), info.User.ID, key, route, hash)
+			} else {
+				finished = true
+			}
+		} else {
+			_ = s.Store.ReleaseIdempotency(r.Context(), info.User.ID, key, route, hash)
+			finished = true
 		}
 		recw.flush()
 	}

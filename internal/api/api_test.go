@@ -5,12 +5,17 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"log"
 	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/textproto"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,6 +52,233 @@ func newTestEnv(t *testing.T) *testEnv {
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(func() { ts.Close(); st.Close() })
 	return &testEnv{t: t, st: st, ts: ts, token: raw}
+}
+
+func makePNGBytes(t *testing.T, width, height int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, width, height))
+	img.Set(0, 0, color.RGBA{R: 0x22, G: 0x88, B: 0xee, A: 0xff})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func uploadAttachmentBytes(t *testing.T, owner *testClient, itemID, filename, declaredContentType string, data []byte) []byte {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	if err := mw.WriteField("item_id", itemID); err != nil {
+		t.Fatalf("write item_id: %v", err)
+	}
+	header := make(textproto.MIMEHeader)
+	header.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, filename))
+	if declaredContentType != "" {
+		header.Set("Content-Type", declaredContentType)
+	}
+	part, err := mw.CreatePart(header)
+	if err != nil {
+		t.Fatalf("create part: %v", err)
+	}
+	if _, err := part.Write(data); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close multipart: %v", err)
+	}
+	req, err := http.NewRequest("POST", owner.base+"/api/v1/attachments", &body)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if owner.csrf != "" {
+		req.Header.Set("X-CSRF-Token", owner.csrf)
+	}
+	resp, err := owner.hc.Do(req)
+	if err != nil {
+		t.Fatalf("upload attachment: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload attachment: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	return raw
+}
+
+func postAttachmentForStatus(t *testing.T, owner *testClient, itemID, filename, declaredContentType string, data []byte) (int, []byte, http.Header) {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("item_id", itemID)
+	header := make(textproto.MIMEHeader)
+	header.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, filename))
+	if declaredContentType != "" {
+		header.Set("Content-Type", declaredContentType)
+	}
+	part, err := mw.CreatePart(header)
+	if err != nil {
+		t.Fatalf("create part: %v", err)
+	}
+	_, _ = part.Write(data)
+	_ = mw.Close()
+	req, err := http.NewRequest("POST", owner.base+"/api/v1/attachments", &body)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if owner.csrf != "" {
+		req.Header.Set("X-CSRF-Token", owner.csrf)
+	}
+	resp, err := owner.hc.Do(req)
+	if err != nil {
+		t.Fatalf("upload attachment: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, raw, resp.Header
+}
+
+func TestIdempotencyConcurrentSameKeyCreatesOnce(t *testing.T) {
+	e := newTestEnv(t)
+	owner := e.setupOwner(t)
+	payload := []byte(`{"title":"并发幂等"}`)
+	start := make(chan struct{})
+	type result struct {
+		status int
+		body   []byte
+		replay string
+		err    error
+	}
+	results := make(chan result, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-start
+			req, err := http.NewRequest("POST", e.ts.URL+"/api/v1/memos", bytes.NewReader(payload))
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Idempotency-Key", "race-key-1")
+			req.Header.Set("X-CSRF-Token", owner.csrf)
+			resp, err := owner.hc.Do(req)
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			defer resp.Body.Close()
+			raw, _ := io.ReadAll(resp.Body)
+			results <- result{status: resp.StatusCode, body: raw, replay: resp.Header.Get("X-Idempotency-Replayed")}
+		}()
+	}
+	close(start)
+	var firstID string
+	replayed := 0
+	for i := 0; i < 2; i++ {
+		res := <-results
+		if res.err != nil {
+			t.Fatalf("concurrent request failed: %v", res.err)
+		}
+		if res.status != 201 {
+			t.Fatalf("concurrent request status=%d body=%s", res.status, string(res.body))
+		}
+		var m map[string]any
+		if err := json.Unmarshal(res.body, &m); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		id, _ := m["id"].(string)
+		if id == "" {
+			t.Fatalf("missing id in response: %s", string(res.body))
+		}
+		if firstID == "" {
+			firstID = id
+		} else if id != firstID {
+			t.Fatalf("concurrent responses have different ids: %s vs %s", firstID, id)
+		}
+		if res.replay == "true" {
+			replayed++
+		}
+	}
+	if replayed != 1 {
+		t.Fatalf("want exactly one replayed response, got %d", replayed)
+	}
+	var count int
+	if err := e.st.DB.QueryRow(`SELECT COUNT(*) FROM yice_items WHERE type='memo' AND deleted_at IS NULL`).Scan(&count); err != nil {
+		t.Fatalf("count memos: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("concurrent same-key requests created %d memos, want 1", count)
+	}
+}
+
+func TestAttachmentContentDetectionAndHeaders(t *testing.T) {
+	e := newTestEnv(t)
+	owner := e.setupOwner(t)
+	status, item := owner.json("POST", "/api/v1/memos", map[string]any{"title": "附件测试"}, map[string]string{"Idempotency-Key": "att-item-1"})
+	if status != 201 {
+		t.Fatalf("create memo: %d %v", status, item)
+	}
+	itemID := item["id"].(string)
+
+	svg := []byte(`<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>alert(2)</script></svg>`)
+	html := []byte(`<!doctype html><html><body><script>alert(1)</script></body></html>`)
+
+	cases := []struct {
+		name        string
+		filename    string
+		contentType string
+		data        []byte
+	}{
+		{"svg-declared", "evil.svg", "image/svg+xml", svg},
+		{"svg-spoofed-png", "evil.png", "image/png", svg},
+		{"html-spoofed-png", "fake.png", "image/png", html},
+		{"html-with-png-magic", "fake.png", "image/png", append([]byte("\x89PNG\r\n\x1a\n"), html...)},
+	}
+	for _, tc := range cases {
+		status, raw, _ := postAttachmentForStatus(t, owner, itemID, tc.filename, tc.contentType, tc.data)
+		if status != 400 {
+			t.Fatalf("%s: want 400, got %d body=%s", tc.name, status, string(raw))
+		}
+	}
+
+	pngData := makePNGBytes(t, 3, 2)
+	// 声明类型故意写错，服务端必须存检测出的 image/png。
+	status, raw, _ := postAttachmentForStatus(t, owner, itemID, "real.png", "image/jpeg", pngData)
+	if status != 201 {
+		t.Fatalf("normal png upload: status=%d body=%s", status, string(raw))
+	}
+	var att map[string]any
+	if err := json.Unmarshal(raw, &att); err != nil {
+		t.Fatalf("decode attachment: %v", err)
+	}
+	if att["mime"] != "image/png" {
+		t.Fatalf("stored mime should be detected image/png, got %v", att["mime"])
+	}
+	if att["width"].(float64) != 3 || att["height"].(float64) != 2 {
+		t.Fatalf("stored dimensions: %v x %v", att["width"], att["height"])
+	}
+	attID := att["id"].(string)
+	status, fileBytes, hdr := owner.do("GET", "/api/v1/attachments/"+attID+"/file", nil, nil)
+	if status != 200 {
+		t.Fatalf("download attachment: %d %s", status, string(fileBytes))
+	}
+	if hdr.Get("Content-Type") != "image/png" {
+		t.Fatalf("download content-type: %q", hdr.Get("Content-Type"))
+	}
+	if !strings.Contains(hdr.Get("Content-Disposition"), "attachment") {
+		t.Fatalf("download content-disposition: %q", hdr.Get("Content-Disposition"))
+	}
+	if hdr.Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+		t.Fatalf("download CSP: %q", hdr.Get("Content-Security-Policy"))
+	}
+	if hdr.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("download nosniff: %q", hdr.Get("X-Content-Type-Options"))
+	}
+	if !bytes.Equal(fileBytes, pngData) {
+		t.Fatalf("downloaded bytes differ from uploaded png")
+	}
 }
 
 type testClient struct {
@@ -601,31 +833,20 @@ func TestTypedResourceAPIsProjectionSearchQuickInputExports(t *testing.T) {
 	expectStatus(t, status, 400, raw)
 
 	// Attachment upload/download/delete.
-	var mbuf bytes.Buffer
-	mw := multipart.NewWriter(&mbuf)
-	_ = mw.WriteField("item_id", evID)
-	fw, _ := mw.CreateFormFile("file", "note.png")
-	_, _ = fw.Write([]byte("\x89PNG\r\n\x1a\nfakeimage"))
-	_ = mw.Close()
-	req, _ := http.NewRequest("POST", e.ts.URL+"/api/v1/attachments", &mbuf)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	req.Header.Set("X-CSRF-Token", owner.csrf)
-	resp, err := owner.hc.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	attRaw, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != 201 {
-		t.Fatalf("upload attachment: %d %s", resp.StatusCode, string(attRaw))
-	}
+	attRaw := uploadAttachmentBytes(t, owner, evID, "note.png", "image/png", makePNGBytes(t, 2, 2))
 	var att map[string]any
 	_ = json.Unmarshal(attRaw, &att)
+	if att["mime"] != "image/png" {
+		t.Fatalf("attachment mime: %v", att)
+	}
 	attID := att["id"].(string)
 	status, fileBytes, hdr := owner.do("GET", "/api/v1/attachments/"+attID+"/file", nil, nil)
 	expectStatus(t, status, 200, fileBytes)
 	if !strings.HasPrefix(hdr.Get("Content-Type"), "image/") || len(fileBytes) == 0 {
 		t.Fatalf("attachment file: ct=%s len=%d", hdr.Get("Content-Type"), len(fileBytes))
+	}
+	if !strings.Contains(hdr.Get("Content-Disposition"), "attachment") {
+		t.Fatalf("attachment disposition: %v", hdr)
 	}
 	if status, _ := owner.json("DELETE", "/api/v1/attachments/"+attID, nil); status != 200 {
 		t.Fatalf("delete attachment: %d", status)

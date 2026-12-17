@@ -133,7 +133,7 @@ final class StoreTests: XCTestCase {
         var remoteWithRev = remote
         remoteWithRev.rev = 3
         let record = SyncRecord(kind: "reminder", id: "rem-1", rev: 2, data: .object(["enabled": .bool(true)]))
-        let result = await store.applySyncPull(
+        let result = try await store.applySyncPull(
             entries: [remoteWithRev],
             deletedEntrySourceIDs: [],
             records: [record],
@@ -160,7 +160,7 @@ final class StoreTests: XCTestCase {
         var entry = sampleTodo(id: "gone")
         _ = try await store.upsert(entry, fromRemote: true)
         entry.title = "ignored"
-        let result = await store.applySyncPull(
+        let result = try await store.applySyncPull(
             entries: [],
             deletedEntrySourceIDs: ["gone"],
             records: [],
@@ -178,7 +178,7 @@ final class StoreTests: XCTestCase {
         let stale = try await store.upsert(sampleTodo(id: "stale"), fromRemote: true)
         XCTAssertNotNil(stale)
         let snapshot = sampleTodo(id: "server", title: "快照条目")
-        let result = await store.applyBootstrap(
+        let result = try await store.applyBootstrap(
             entries: [snapshot],
             records: [SyncRecord(kind: "list", id: "l1", rev: 1)],
             cursor: 99,
@@ -200,8 +200,8 @@ final class StoreTests: XCTestCase {
         let entry = try await store.create(sampleTodo())
         let pending = await store.pendingOutbox()
         let opID = pending[0].opID
-        await store.applyServerRev(entryID: entry.id, rev: 9)
-        await store.acknowledgeApplied(opIDs: [opID])
+        try await store.applyServerRev(entryID: entry.id, rev: 9)
+        try await store.acknowledgeApplied(opIDs: [opID])
         let outbox = await store.outbox()
         XCTAssertTrue(outbox.isEmpty)
         let stored = await store.entry(id: entry.id)
@@ -220,8 +220,8 @@ final class StoreTests: XCTestCase {
               let opB = pending.first(where: { $0.entryID == b.id })?.opID else {
             return XCTFail("缺少 outbox")
         }
-        await store.markOutboxConflict(opID: opA, current: .object(["title": .string("服务端")]), message: "version_conflict")
-        await store.markOutboxRejected(opID: opB, error: "diary_date_taken")
+        try await store.markOutboxConflict(opID: opA, current: .object(["title": .string("服务端")]), message: "version_conflict")
+        try await store.markOutboxRejected(opID: opB, error: "diary_date_taken")
 
         let outbox = await store.outbox()
         XCTAssertEqual(outbox.first { $0.opID == opA }?.status, .conflict)
@@ -238,7 +238,7 @@ final class StoreTests: XCTestCase {
 
     func testRawMutationAndTransportFailureKeepPending() async throws {
         let store = LocalStore(fileURL: tempURL())
-        let raw = await store.enqueueRawMutation(
+        let raw = try await store.enqueueRawMutation(
             entityKind: "reminder",
             entityID: "rem-1",
             operation: .upsert,
@@ -247,7 +247,7 @@ final class StoreTests: XCTestCase {
         )
         XCTAssertEqual(raw.entityKind, "reminder")
         XCTAssertEqual(raw.baseRev, 2)
-        await store.markOutboxTransportFailure(opIDs: [raw.opID], error: "offline")
+        try await store.markOutboxTransportFailure(opIDs: [raw.opID], error: "offline")
         let pending = await store.pendingOutbox()
         XCTAssertEqual(pending.count, 1)
         XCTAssertEqual(pending[0].attempts, 1)
@@ -256,11 +256,98 @@ final class StoreTests: XCTestCase {
 
     func testTagsAreIdempotent() async throws {
         let store = LocalStore(fileURL: tempURL())
-        let first = await store.addTag(name: "工作")
-        let second = await store.addTag(name: "工作")
+        let first = try await store.addTag(name: "工作")
+        let second = try await store.addTag(name: "工作")
         XCTAssertEqual(first.id, second.id)
         let tags = await store.tags()
         XCTAssertEqual(tags.count, 1)
+    }
+
+    func testConflictDraftProtectedFromRemoteUpdateAndRestoredFromSnapshot() async throws {
+        let store = LocalStore(fileURL: tempURL())
+        let local = try await store.create(sampleTodo(id: "conflict-1", title: "本地草稿"))
+        let pending = await store.pendingOutbox()
+        let opID = pending[0].opID
+        try await store.markOutboxConflict(
+            opID: opID,
+            current: .object(["rev": .int(5), "title": .string("服务端版本")]),
+            message: "version_conflict"
+        )
+
+        var remote = sampleTodo(id: "conflict-1", title: "远端更新")
+        remote.rev = 5
+        _ = try await store.applySyncPull(
+            entries: [remote],
+            deletedEntrySourceIDs: [],
+            records: [],
+            cursor: 10,
+            projectionEpoch: 2
+        )
+
+        // 冲突草稿必须保留，不能被远端更新覆盖。
+        let afterPull = await store.entry(id: local.id)
+        XCTAssertEqual(afterPull?.title, "本地草稿")
+        XCTAssertEqual(afterPull?.syncState, .conflict)
+
+        // 选择保留本地：从 mutation 快照恢复本地条目并恢复 pending。
+        try await store.resolveConflict(opID: opID, adoptServer: false)
+        let restored = await store.entry(id: local.id)
+        XCTAssertEqual(restored?.title, "本地草稿")
+        XCTAssertEqual(restored?.syncState, .pending)
+        let pendingOutbox = await store.pendingOutbox()
+        XCTAssertEqual(pendingOutbox.first?.opID, opID)
+
+        // 再次冲突后明确选择采用服务端版本，才允许后续远端更新覆盖本地。
+        try await store.markOutboxConflict(opID: opID, current: .object(["rev": .int(6)]), message: "version_conflict")
+        try await store.resolveConflict(opID: opID, adoptServer: true)
+        let clearedOutbox = await store.outbox()
+        XCTAssertTrue(clearedOutbox.isEmpty)
+        remote.rev = 6
+        _ = try await store.applySyncPull(
+            entries: [remote],
+            deletedEntrySourceIDs: [],
+            records: [],
+            cursor: 11,
+            projectionEpoch: 2
+        )
+        let serverWins = await store.entry(id: local.id)
+        XCTAssertEqual(serverWins?.title, "远端更新")
+        XCTAssertEqual(serverWins?.syncState, .synced)
+    }
+
+    func testPersistFailurePropagatesAndDoesNotAdvanceCursor() async throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yice-persist-fail-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        let blocker = base.appendingPathComponent("not-a-directory")
+        try Data("blocker".utf8).write(to: blocker)
+        let store = LocalStore(fileURL: blocker.appendingPathComponent("store.json"))
+
+        do {
+            _ = try await store.create(sampleTodo())
+            XCTFail("落盘失败应向上抛出")
+        } catch let error as LocalStoreError {
+            guard case .persistFailed = error else {
+                return XCTFail("应为 persistFailed，实际 \(error)")
+            }
+        }
+
+        do {
+            _ = try await store.applySyncPull(
+                entries: [sampleTodo(id: "remote-1")],
+                deletedEntrySourceIDs: [],
+                records: [],
+                cursor: 42,
+                projectionEpoch: 1
+            )
+            XCTFail("落盘失败时 applySyncPull 应抛出")
+        } catch is LocalStoreError {
+            // expected
+        }
+        let cursor = await store.syncCursor()
+        XCTAssertNil(cursor, "落盘失败不得推进同步游标")
+        let entries = await store.allEntries()
+        XCTAssertTrue(entries.isEmpty, "落盘失败应回滚内存状态")
     }
 
     func testAttachmentStoreSavesLoadsAndRejectsNonImage() async throws {

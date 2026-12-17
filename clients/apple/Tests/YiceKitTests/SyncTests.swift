@@ -274,7 +274,7 @@ final class SyncTests: XCTestCase {
 
     func testResyncRequiredTriggersBootstrap() async throws {
         let store = LocalStore(fileURL: tempStoreURL())
-        _ = await store.applySyncPull(entries: [], deletedEntrySourceIDs: [], records: [], cursor: 5, projectionEpoch: 1)
+        _ = try await store.applySyncPull(entries: [], deletedEntrySourceIDs: [], records: [], cursor: 5, projectionEpoch: 1)
 
         let resyncError: [String: Any] = [
             "error": [
@@ -427,6 +427,46 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(terms.first?["freq"] as? String, "MONTHLY")
         XCTAssertEqual(terms.first?["amount_minor"] as? Int, 2_800)
         XCTAssertEqual(terms.first?["month_end_policy"] as? String, "clamp")
+    }
+
+    // MARK: - 配置编码与敏感字段
+
+    func testServiceConfigEncodingExcludesSensitiveTokens() throws {
+        let config = YiceServiceConfig(
+            serverURL: URL(string: "https://yice.example.com"),
+            sessionToken: "sess-secret",
+            apiToken: "yice_pat_secret",
+            csrfToken: "csrf-secret",
+            clientKind: .ios,
+            deviceName: "iPhone"
+        )
+        let data = try JSONEncoder().encode(config)
+        let json = String(data: data, encoding: .utf8) ?? ""
+        XCTAssertFalse(json.contains("sess-secret"))
+        XCTAssertFalse(json.contains("yice_pat_secret"))
+        XCTAssertFalse(json.contains("csrf-secret"))
+        XCTAssertFalse(json.contains("sessionToken"))
+        XCTAssertFalse(json.contains("apiToken"))
+        XCTAssertFalse(json.contains("csrfToken"))
+        XCTAssertTrue(json.contains("https://yice.example.com"))
+
+        let decoded = try JSONDecoder().decode(YiceServiceConfig.self, from: data)
+        XCTAssertEqual(decoded.serverURL?.absoluteString, "https://yice.example.com")
+        XCTAssertEqual(decoded.clientKind, .ios)
+        XCTAssertEqual(decoded.deviceName, "iPhone")
+        XCTAssertNil(decoded.sessionToken)
+        XCTAssertNil(decoded.apiToken)
+        XCTAssertNil(decoded.csrfToken)
+
+        // 旧版 JSON 即使带敏感字段，解码后也不保留在配置对象中。
+        let legacy = Data("""
+        {"serverURL":"https://yice.example.com","sessionToken":"old","apiToken":"old-api","csrfToken":"old-csrf","clientKind":"macos"}
+        """.utf8)
+        let migrated = try JSONDecoder().decode(YiceServiceConfig.self, from: legacy)
+        XCTAssertNil(migrated.sessionToken)
+        XCTAssertNil(migrated.apiToken)
+        XCTAssertNil(migrated.csrfToken)
+        XCTAssertEqual(migrated.clientKind, .macos)
     }
 
     // MARK: - 账户与会话（§6）
