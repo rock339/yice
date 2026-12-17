@@ -609,7 +609,7 @@ func insertOccurrenceTx(ctx context.Context, tx dbTX, o *Occurrence) error {
 	return err
 }
 
-const occCols = `o.occurrence_key,o.owner_id,o.item_id,o.type,o.anchor_kind,o.time_shape,o.start_date,o.end_date,o.starts_at,o.ends_at,o.tz,o.state,o.source_rev,COALESCE(i.title,'')`
+const occCols = `o.occurrence_key,o.owner_id,o.item_id,o.type,o.anchor_kind,o.time_shape,o.start_date,o.end_date,o.starts_at,o.ends_at,o.tz,o.state,i.rev,COALESCE(i.title,'')`
 
 func scanOccurrence(sc interface{ Scan(dest ...any) error }) (*Occurrence, error) {
 	var o Occurrence

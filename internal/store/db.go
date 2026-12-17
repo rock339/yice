@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	_ "time/tzdata"
 
@@ -354,11 +355,45 @@ func validateDate(s string) error {
 	return nil
 }
 
+const maxCachedLocations = 256
+
+var locationCache = struct {
+	sync.RWMutex
+	entries map[string]*time.Location
+}{entries: make(map[string]*time.Location)}
+
+// lookupLocation validates and resolves an IANA timezone using a bounded,
+// concurrency-safe cache (time.LoadLocation costs ~129µs per call here).
+func lookupLocation(tz string) (*time.Location, error) {
+	locationCache.RLock()
+	loc, ok := locationCache.entries[tz]
+	locationCache.RUnlock()
+	if ok {
+		return loc, nil
+	}
+	loaded, err := time.LoadLocation(tz)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid timezone %q", ErrInvalid, tz)
+	}
+	locationCache.Lock()
+	if _, exists := locationCache.entries[tz]; !exists {
+		if len(locationCache.entries) >= maxCachedLocations {
+			for k := range locationCache.entries {
+				delete(locationCache.entries, k)
+				break
+			}
+		}
+		locationCache.entries[tz] = loaded
+	}
+	locationCache.Unlock()
+	return loaded, nil
+}
+
 func loadLocation(tz string) *time.Location {
 	if tz == "" {
 		return time.UTC
 	}
-	if loc, err := time.LoadLocation(tz); err == nil {
+	if loc, err := lookupLocation(tz); err == nil {
 		return loc
 	}
 	return time.UTC
@@ -368,10 +403,8 @@ func validateTZ(tz string) error {
 	if tz == "" {
 		return fmt.Errorf("%w: timezone is required", ErrInvalid)
 	}
-	if _, err := time.LoadLocation(tz); err != nil {
-		return fmt.Errorf("%w: invalid timezone %q", ErrInvalid, tz)
-	}
-	return nil
+	_, err := lookupLocation(tz)
+	return err
 }
 
 // dateAtLocalMidnight converts a local date in tz to UTC milliseconds.

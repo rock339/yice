@@ -387,6 +387,10 @@ func (s *Store) UpdateTodo(ctx context.Context, ownerID, id string, baseRev int6
 		if err := validateTodo(ctx, tx, ownerID, in); err != nil {
 			return err
 		}
+		projectionChanged, err := todoProjectionChanged(ctx, tx, id, in)
+		if err != nil {
+			return err
+		}
 		newRev := row.Rev + 1
 		now := Now()
 		if _, err := tx.ExecContext(ctx, `UPDATE yice_items SET title=?,body_md=?,updated_at=?,rev=? WHERE owner_id=? AND id=?`,
@@ -408,7 +412,11 @@ func (s *Store) UpdateTodo(ctx context.Context, ownerID, id string, baseRev int6
 		if err := cancelJobsForItemTx(ctx, tx, id, "item_updated"); err != nil {
 			return err
 		}
-		if err := refreshItemProjectionTx(ctx, tx, ownerID, id); err != nil {
+		if projectionChanged {
+			if err := refreshItemProjectionTx(ctx, tx, ownerID, id); err != nil {
+				return err
+			}
+		} else if _, err := bumpProjectionEpochTx(tx); err != nil {
 			return err
 		}
 		row2, err := loadItemRow(ctx, tx, ownerID, id, true)
@@ -451,13 +459,13 @@ func (s *Store) ListTodos(ctx context.Context, ownerID string, f TodoFilter) ([]
 	if err != nil {
 		return nil, 0, err
 	}
+	h, err := loadHydration(ctx, s.DB, rowsList)
+	if err != nil {
+		return nil, 0, err
+	}
 	out := make([]*Todo, 0, len(rowsList))
 	for _, r := range rowsList {
-		t, err := loadTodo(ctx, s.DB, r)
-		if err != nil {
-			return nil, 0, err
-		}
-		out = append(out, t)
+		out = append(out, h.hydrateTodo(r))
 	}
 	return out, total, nil
 }
@@ -569,7 +577,9 @@ func (s *Store) UpdateMemo(ctx context.Context, ownerID, id string, baseRev int6
 		if err := logChangeTx(ctx, tx, ownerID, "item", id, newRev, "upsert"); err != nil {
 			return err
 		}
-		if err := refreshItemProjectionTx(ctx, tx, ownerID, id); err != nil {
+		// Memo occurrence is derived from immutable created_at; metadata updates
+		// never change the projection rows.
+		if _, err := bumpProjectionEpochTx(tx); err != nil {
 			return err
 		}
 		row2, err := loadItemRow(ctx, tx, ownerID, id, true)
@@ -601,13 +611,13 @@ func (s *Store) ListMemos(ctx context.Context, ownerID string, limit, offset int
 	if err != nil {
 		return nil, 0, err
 	}
+	h, err := loadHydration(ctx, s.DB, list)
+	if err != nil {
+		return nil, 0, err
+	}
 	out := make([]*Memo, 0, len(list))
 	for _, r := range list {
-		m, err := loadMemo(ctx, s.DB, r)
-		if err != nil {
-			return nil, 0, err
-		}
-		out = append(out, m)
+		out = append(out, h.hydrateMemo(r))
 	}
 	return out, total, nil
 }
@@ -752,6 +762,10 @@ func (s *Store) UpdateDiary(ctx context.Context, ownerID, id string, baseRev int
 		if err := validateDiary(in); err != nil {
 			return err
 		}
+		projectionChanged, err := diaryProjectionChanged(ctx, tx, id, in.DiaryDate)
+		if err != nil {
+			return err
+		}
 		var otherID string
 		err = tx.QueryRowContext(ctx, `SELECT item_id FROM yice_diaries WHERE owner_id=? AND diary_date=? AND item_id<>?`, ownerID, in.DiaryDate, id).Scan(&otherID)
 		if err == nil {
@@ -775,7 +789,11 @@ func (s *Store) UpdateDiary(ctx context.Context, ownerID, id string, baseRev int
 		if err := logChangeTx(ctx, tx, ownerID, "item", id, newRev, "upsert"); err != nil {
 			return err
 		}
-		if err := refreshItemProjectionTx(ctx, tx, ownerID, id); err != nil {
+		if projectionChanged {
+			if err := refreshItemProjectionTx(ctx, tx, ownerID, id); err != nil {
+				return err
+			}
+		} else if _, err := bumpProjectionEpochTx(tx); err != nil {
 			return err
 		}
 		row2, err := loadItemRow(ctx, tx, ownerID, id, true)
@@ -818,13 +836,13 @@ func (s *Store) ListDiaries(ctx context.Context, ownerID, from, to string, limit
 	if err != nil {
 		return nil, 0, err
 	}
+	h, err := loadHydration(ctx, s.DB, list)
+	if err != nil {
+		return nil, 0, err
+	}
 	out := make([]*Diary, 0, len(list))
 	for _, r := range list {
-		d, err := loadDiary(ctx, s.DB, r)
-		if err != nil {
-			return nil, 0, err
-		}
-		out = append(out, d)
+		out = append(out, h.hydrateDiary(r))
 	}
 	return out, total, nil
 }
@@ -1023,6 +1041,10 @@ func (s *Store) UpdateEvent(ctx context.Context, ownerID, id string, baseRev int
 		if err := validateEvent(in); err != nil {
 			return err
 		}
+		projectionChanged, err := eventProjectionChanged(ctx, tx, id, in)
+		if err != nil {
+			return err
+		}
 		newRev := row.Rev + 1
 		now := Now()
 		if _, err := tx.ExecContext(ctx, `UPDATE yice_items SET title=?,body_md=?,updated_at=?,rev=? WHERE owner_id=? AND id=?`,
@@ -1044,7 +1066,11 @@ func (s *Store) UpdateEvent(ctx context.Context, ownerID, id string, baseRev int
 		if err := cancelJobsForItemTx(ctx, tx, id, "item_updated"); err != nil {
 			return err
 		}
-		if err := refreshItemProjectionTx(ctx, tx, ownerID, id); err != nil {
+		if projectionChanged {
+			if err := refreshItemProjectionTx(ctx, tx, ownerID, id); err != nil {
+				return err
+			}
+		} else if _, err := bumpProjectionEpochTx(tx); err != nil {
 			return err
 		}
 		row2, err := loadItemRow(ctx, tx, ownerID, id, true)
@@ -1076,13 +1102,13 @@ func (s *Store) ListEvents(ctx context.Context, ownerID string, limit, offset in
 	if err != nil {
 		return nil, 0, err
 	}
+	h, err := loadHydration(ctx, s.DB, list)
+	if err != nil {
+		return nil, 0, err
+	}
 	out := make([]*Event, 0, len(list))
 	for _, r := range list {
-		e, err := loadEvent(ctx, s.DB, r)
-		if err != nil {
-			return nil, 0, err
-		}
-		out = append(out, e)
+		out = append(out, h.hydrateEvent(r))
 	}
 	return out, total, nil
 }
@@ -1229,6 +1255,7 @@ func (s *Store) UpdateLedgerEntry(ctx context.Context, ownerID, id string, baseR
 		if err := validateLedger(in); err != nil {
 			return err
 		}
+		projectionChanged := existing.OccurredDate != in.OccurredDate
 		newRev := row.Rev + 1
 		now := Now()
 		if _, err := tx.ExecContext(ctx, `UPDATE yice_items SET title=?,body_md=?,updated_at=?,rev=? WHERE owner_id=? AND id=?`,
@@ -1247,7 +1274,11 @@ func (s *Store) UpdateLedgerEntry(ctx context.Context, ownerID, id string, baseR
 		if err := logChangeTx(ctx, tx, ownerID, "item", id, newRev, "upsert"); err != nil {
 			return err
 		}
-		if err := refreshItemProjectionTx(ctx, tx, ownerID, id); err != nil {
+		if projectionChanged {
+			if err := refreshItemProjectionTx(ctx, tx, ownerID, id); err != nil {
+				return err
+			}
+		} else if _, err := bumpProjectionEpochTx(tx); err != nil {
 			return err
 		}
 		row2, err := loadItemRow(ctx, tx, ownerID, id, true)
@@ -1362,13 +1393,13 @@ func (s *Store) ListLedgerEntries(ctx context.Context, ownerID string, f LedgerF
 	if err != nil {
 		return nil, 0, err
 	}
+	h, err := loadHydration(ctx, s.DB, list)
+	if err != nil {
+		return nil, 0, err
+	}
 	out := make([]*LedgerEntry, 0, len(list))
 	for _, r := range list {
-		e, err := loadLedger(ctx, s.DB, r)
-		if err != nil {
-			return nil, 0, err
-		}
-		out = append(out, e)
+		out = append(out, h.hydrateLedger(r))
 	}
 	return out, total, nil
 }
@@ -1643,6 +1674,8 @@ func (s *Store) UpdateSubscription(ctx context.Context, ownerID, id string, base
 		if err := validateSubscription(ctx, tx, ownerID, in, false); err != nil {
 			return err
 		}
+		projectionChanged := existing.Status != in.Status || existing.StartDate != in.StartDate ||
+			existing.TZ != in.TZ || !stringPtrEqual(existing.EndDate, in.EndDate)
 		newRev := row.Rev + 1
 		now := Now()
 		if _, err := tx.ExecContext(ctx, `UPDATE yice_items SET title=?,body_md=?,updated_at=?,rev=? WHERE owner_id=? AND id=?`,
@@ -1661,10 +1694,13 @@ func (s *Store) UpdateSubscription(ctx context.Context, ownerID, id string, base
 		if err := cancelJobsForItemTx(ctx, tx, id, "item_updated"); err != nil {
 			return err
 		}
-		if err := refreshItemProjectionTx(ctx, tx, ownerID, id); err != nil {
+		if projectionChanged {
+			if err := refreshItemProjectionTx(ctx, tx, ownerID, id); err != nil {
+				return err
+			}
+		} else if _, err := bumpProjectionEpochTx(tx); err != nil {
 			return err
 		}
-		_ = existing
 		row2, err := loadItemRow(ctx, tx, ownerID, id, true)
 		if err != nil {
 			return err
@@ -1754,13 +1790,13 @@ func (s *Store) ListSubscriptions(ctx context.Context, ownerID, status string, l
 	if err != nil {
 		return nil, 0, err
 	}
+	h, err := loadHydration(ctx, s.DB, list)
+	if err != nil {
+		return nil, 0, err
+	}
 	out := make([]*Subscription, 0, len(list))
 	for _, r := range list {
-		sub, err := loadSubscription(ctx, s.DB, r)
-		if err != nil {
-			return nil, 0, err
-		}
-		out = append(out, sub)
+		out = append(out, h.hydrateSubscription(r))
 	}
 	return out, total, nil
 }

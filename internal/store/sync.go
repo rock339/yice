@@ -206,7 +206,7 @@ type BootstrapRow struct {
 func (s *Store) SyncBootstrap(ctx context.Context, ownerID string) (*BootstrapResult, error) {
 	res := &BootstrapResult{Entities: []BootstrapRow{}}
 	err := s.Tx(ctx, func(tx *sql.Tx) error {
-		// Items (non-deleted).
+		// Items (non-deleted), with side tables/tags/rules loaded in bulk.
 		rows, err := tx.QueryContext(ctx, `SELECT `+itemCols+` FROM yice_items WHERE owner_id=? AND deleted_at IS NULL ORDER BY created_at ASC`, ownerID)
 		if err != nil {
 			return err
@@ -215,133 +215,178 @@ func (s *Store) SyncBootstrap(ctx context.Context, ownerID string) (*BootstrapRe
 		if err != nil {
 			return err
 		}
-		for _, r := range items {
-			data, rev, _, err := loadEntityForSync(ctx, tx, ownerID, KindItem, r.ID)
-			if err != nil {
-				return err
-			}
-			res.Entities = append(res.Entities, BootstrapRow{Kind: KindItem, ID: r.ID, Rev: rev, Data: data})
-		}
-		for _, kind := range []string{KindList, KindAccount, KindCategory, KindTag} {
-			var table string
-			switch kind {
-			case KindList:
-				table = "yice_lists"
-			case KindAccount:
-				table = "yice_accounts"
-			case KindCategory:
-				table = "yice_categories"
-			case KindTag:
-				table = "yice_tags"
-			}
-			qrows, err := tx.QueryContext(ctx, `SELECT id FROM `+table+` WHERE owner_id=? AND archived_at IS NULL`, ownerID)
-			if err != nil {
-				return err
-			}
-			var ids []string
-			for qrows.Next() {
-				var id string
-				if err := qrows.Scan(&id); err != nil {
-					qrows.Close()
-					return err
-				}
-				ids = append(ids, id)
-			}
-			qrows.Close()
-			for _, id := range ids {
-				data, rev, _, err := loadEntityForSync(ctx, tx, ownerID, kind, id)
-				if err != nil {
-					return err
-				}
-				res.Entities = append(res.Entities, BootstrapRow{Kind: kind, ID: id, Rev: rev, Data: data})
-			}
-		}
-		// Reminders (non-deleted).
-		rr, err := tx.QueryContext(ctx, `SELECT id FROM yice_reminders WHERE owner_id=? AND deleted_at IS NULL`, ownerID)
+		itemData, err := loadItemsForSyncBulk(ctx, tx, items)
 		if err != nil {
 			return err
 		}
-		var remIDs []string
+		for _, r := range items {
+			res.Entities = append(res.Entities, BootstrapRow{Kind: KindItem, ID: r.ID, Rev: r.Rev, Data: itemData[r.ID]})
+		}
+
+		// Dictionaries (non-archived), scanned directly.
+		lrows, err := tx.QueryContext(ctx, `SELECT id,owner_id,name,position,archived_at,rev FROM yice_lists WHERE owner_id=? AND archived_at IS NULL`, ownerID)
+		if err != nil {
+			return err
+		}
+		for lrows.Next() {
+			var l List
+			var archived sql.NullString
+			if err := lrows.Scan(&l.ID, &l.OwnerID, &l.Name, &l.Position, &archived, &l.Rev); err != nil {
+				lrows.Close()
+				return err
+			}
+			l.ArchivedAt = scanNull(archived)
+			res.Entities = append(res.Entities, BootstrapRow{Kind: KindList, ID: l.ID, Rev: l.Rev, Data: &l})
+		}
+		lrows.Close()
+		if err := lrows.Err(); err != nil {
+			return err
+		}
+		arows, err := tx.QueryContext(ctx, `SELECT id,owner_id,name,kind,currency,opening_balance_minor,archived_at,rev FROM yice_accounts WHERE owner_id=? AND archived_at IS NULL`, ownerID)
+		if err != nil {
+			return err
+		}
+		for arows.Next() {
+			var a Account
+			var archived sql.NullString
+			if err := arows.Scan(&a.ID, &a.OwnerID, &a.Name, &a.Kind, &a.Currency, &a.OpeningBalanceMinor, &archived, &a.Rev); err != nil {
+				arows.Close()
+				return err
+			}
+			a.ArchivedAt = scanNull(archived)
+			res.Entities = append(res.Entities, BootstrapRow{Kind: KindAccount, ID: a.ID, Rev: a.Rev, Data: &a})
+		}
+		arows.Close()
+		if err := arows.Err(); err != nil {
+			return err
+		}
+		crows, err := tx.QueryContext(ctx, `SELECT id,owner_id,name,direction,parent_id,archived_at,rev FROM yice_categories WHERE owner_id=? AND archived_at IS NULL`, ownerID)
+		if err != nil {
+			return err
+		}
+		for crows.Next() {
+			var c Category
+			var parent, archived sql.NullString
+			if err := crows.Scan(&c.ID, &c.OwnerID, &c.Name, &c.Direction, &parent, &archived, &c.Rev); err != nil {
+				crows.Close()
+				return err
+			}
+			c.ParentID = scanNull(parent)
+			c.ArchivedAt = scanNull(archived)
+			res.Entities = append(res.Entities, BootstrapRow{Kind: KindCategory, ID: c.ID, Rev: c.Rev, Data: &c})
+		}
+		crows.Close()
+		if err := crows.Err(); err != nil {
+			return err
+		}
+		trows, err := tx.QueryContext(ctx, `SELECT id,owner_id,name,archived_at,rev FROM yice_tags WHERE owner_id=? AND archived_at IS NULL`, ownerID)
+		if err != nil {
+			return err
+		}
+		for trows.Next() {
+			var t Tag
+			var archived sql.NullString
+			if err := trows.Scan(&t.ID, &t.OwnerID, &t.Name, &archived, &t.Rev); err != nil {
+				trows.Close()
+				return err
+			}
+			t.ArchivedAt = scanNull(archived)
+			res.Entities = append(res.Entities, BootstrapRow{Kind: KindTag, ID: t.ID, Rev: t.Rev, Data: &t})
+		}
+		trows.Close()
+		if err := trows.Err(); err != nil {
+			return err
+		}
+
+		// Reminders (non-deleted).
+		rr, err := tx.QueryContext(ctx, `SELECT `+reminderCols+` FROM yice_reminders WHERE owner_id=? AND deleted_at IS NULL`, ownerID)
+		if err != nil {
+			return err
+		}
 		for rr.Next() {
-			var id string
-			if err := rr.Scan(&id); err != nil {
+			r, err := scanReminder(rr)
+			if err != nil {
 				rr.Close()
 				return err
 			}
-			remIDs = append(remIDs, id)
+			res.Entities = append(res.Entities, BootstrapRow{Kind: KindReminder, ID: r.ID, Rev: r.Rev, Data: r})
 		}
 		rr.Close()
-		for _, id := range remIDs {
-			data, rev, _, err := loadEntityForSync(ctx, tx, ownerID, KindReminder, id)
-			if err != nil {
-				return err
-			}
-			res.Entities = append(res.Entities, BootstrapRow{Kind: KindReminder, ID: id, Rev: rev, Data: data})
+		if err := rr.Err(); err != nil {
+			return err
 		}
-		// Exceptions & completions.
-		er, err := tx.QueryContext(ctx, `SELECT e.item_id,e.occurrence_key FROM yice_recurrence_exceptions e JOIN yice_items i ON i.id=e.item_id WHERE i.owner_id=? AND i.deleted_at IS NULL`, ownerID)
+
+		// Exceptions.
+		er, err := tx.QueryContext(ctx, `SELECT e.item_id,e.occurrence_key,e.action,e.override_starts_at,e.override_ends_at,e.override_start_date,e.override_end_date,e.rev
+			FROM yice_recurrence_exceptions e JOIN yice_items i ON i.id=e.item_id WHERE i.owner_id=? AND i.deleted_at IS NULL`, ownerID)
 		if err != nil {
 			return err
 		}
-		var exIDs []string
 		for er.Next() {
-			var itemID, key string
-			if err := er.Scan(&itemID, &key); err != nil {
+			var ex syncRecurrenceException
+			var os, oe sql.NullInt64
+			var osd, oed sql.NullString
+			if err := er.Scan(&ex.ItemID, &ex.OccurrenceKey, &ex.Action, &os, &oe, &osd, &oed, &ex.Rev); err != nil {
 				er.Close()
 				return err
 			}
-			exIDs = append(exIDs, itemID+":"+key)
+			if os.Valid {
+				v := formatMillis(os.Int64)
+				ex.OverrideStarts = &v
+			}
+			if oe.Valid {
+				v := formatMillis(oe.Int64)
+				ex.OverrideEnds = &v
+			}
+			ex.OverrideStartD = scanNull(osd)
+			ex.OverrideEndD = scanNull(oed)
+			res.Entities = append(res.Entities, BootstrapRow{Kind: KindRecurrenceException, ID: ex.ItemID + ":" + ex.OccurrenceKey, Rev: ex.Rev, Data: ex})
 		}
 		er.Close()
-		for _, id := range exIDs {
-			data, rev, _, err := loadEntityForSync(ctx, tx, ownerID, KindRecurrenceException, id)
-			if err != nil {
-				return err
-			}
-			res.Entities = append(res.Entities, BootstrapRow{Kind: KindRecurrenceException, ID: id, Rev: rev, Data: data})
+		if err := er.Err(); err != nil {
+			return err
 		}
-		cr, err := tx.QueryContext(ctx, `SELECT c.item_id,c.occurrence_key FROM yice_todo_completions c JOIN yice_items i ON i.id=c.item_id WHERE i.owner_id=? AND i.deleted_at IS NULL`, ownerID)
+
+		// Completions.
+		cr, err := tx.QueryContext(ctx, `SELECT c.item_id,c.occurrence_key,c.completed_at,c.rev FROM yice_todo_completions c JOIN yice_items i ON i.id=c.item_id WHERE i.owner_id=? AND i.deleted_at IS NULL`, ownerID)
 		if err != nil {
 			return err
 		}
-		var compIDs []string
 		for cr.Next() {
 			var itemID, key string
-			if err := cr.Scan(&itemID, &key); err != nil {
+			var completedMs, rev int64
+			if err := cr.Scan(&itemID, &key, &completedMs, &rev); err != nil {
 				cr.Close()
 				return err
 			}
-			compIDs = append(compIDs, itemID+":"+key)
+			res.Entities = append(res.Entities, BootstrapRow{
+				Kind: KindTodoCompletion, ID: itemID + ":" + key, Rev: rev,
+				Data: map[string]any{"item_id": itemID, "occurrence_key": key, "completed_at": formatMillis(completedMs), "rev": rev},
+			})
 		}
 		cr.Close()
-		for _, id := range compIDs {
-			data, rev, _, err := loadEntityForSync(ctx, tx, ownerID, KindTodoCompletion, id)
-			if err != nil {
-				return err
-			}
-			res.Entities = append(res.Entities, BootstrapRow{Kind: KindTodoCompletion, ID: id, Rev: rev, Data: data})
+		if err := cr.Err(); err != nil {
+			return err
 		}
-		ar, err := tx.QueryContext(ctx, `SELECT id FROM yice_attachments WHERE owner_id=? AND deleted_at IS NULL`, ownerID)
+
+		// Attachments.
+		arr, err := tx.QueryContext(ctx, `SELECT `+attachmentCols+` FROM yice_attachments WHERE owner_id=? AND deleted_at IS NULL`, ownerID)
 		if err != nil {
 			return err
 		}
-		var attIDs []string
-		for ar.Next() {
-			var id string
-			if err := ar.Scan(&id); err != nil {
-				ar.Close()
-				return err
-			}
-			attIDs = append(attIDs, id)
-		}
-		ar.Close()
-		for _, id := range attIDs {
-			data, rev, _, err := loadEntityForSync(ctx, tx, ownerID, KindAttachment, id)
+		for arr.Next() {
+			a, err := scanAttachment(arr)
 			if err != nil {
+				arr.Close()
 				return err
 			}
-			res.Entities = append(res.Entities, BootstrapRow{Kind: KindAttachment, ID: id, Rev: rev, Data: data})
+			res.Entities = append(res.Entities, BootstrapRow{Kind: KindAttachment, ID: a.ID, Rev: a.Rev, Data: a})
 		}
+		arr.Close()
+		if err := arr.Err(); err != nil {
+			return err
+		}
+
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq),0) FROM yice_change_log WHERE owner_id=?`, ownerID).Scan(&res.Cursor); err != nil {
 			return err
 		}

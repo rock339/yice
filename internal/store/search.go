@@ -217,10 +217,14 @@ func (s *Store) Search(ctx context.Context, ownerID string, f SearchQuery) (*Sea
 	if err != nil {
 		return nil, err
 	}
+	bulkData, err := loadItemsForSyncBulk(ctx, s.DB, itemRows)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]*SearchResult, 0, len(itemRows))
 	for _, r := range itemRows {
-		data, _, _, err := loadEntityForSync(ctx, s.DB, ownerID, KindItem, r.ID)
-		if err != nil {
+		data, ok := bulkData[r.ID]
+		if !ok || data == nil {
 			continue
 		}
 		highlights := findRuneHighlights(r.BodyMD, q)
