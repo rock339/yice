@@ -148,6 +148,8 @@ Cookie 会话写操作必须携带 `X-CSRF-Token`（值来自登录/me 响应）
 
 除 GET/删除外，创建实体接口**必须**带 `Idempotency-Key` 请求头（按 owner + key + route + 请求体哈希缓存 2xx 响应 30 天；同 key 不同请求体返回 `409 idempotency_conflict`；重放响应带 `X-Idempotency-Replayed: true`）。
 
+所有需要 JSON 请求体的端点要求 `Content-Type: application/json`（允许带 `charset` 参数或 `+json` 后缀），否则返回 `415 unsupported_media_type`。
+
 更新接口（PUT）**必须**带 `If-Match: <rev>`（也接受带引号 `"<rev>"`）；rev 不匹配返回 `409 version_conflict` 且 `details.current` 为当前实体。删除接口 `If-Match` 可选；不带时使用当前 rev，重复删除幂等返回墓碑。
 
 常用响应包装：列表返回 `{"<plural>":[...],"total":N,"limit":..,"offset":..}`，单个实体直接返回实体 JSON。
@@ -270,7 +272,7 @@ Cookie 会话写操作必须携带 `X-CSRF-Token`（值来自登录/me 响应）
 
 - 返回 `seq > cursor` 的变更，按 `seq ASC`；`limit` 默认 200（`<=0` 按默认值），最大 500；`limit > 500` 返回 `400 invalid_request`
 - **游标推进规则**：客户端按序应用变更并提交本地事务后才把本地游标更新为 `next_cursor`；服务端不维护客户端游标
-- 墓碑至少保留 180 天（当前实现不自动清理墓碑，保留更久）；`cursor > 最大 seq`（如恢复备份/重置后）或未来清理导致失效时返回 `409 cursor_expired`，`details.resync_required=true` 并引导 `/sync/bootstrap`
+- 墓碑至少保留 180 天；默认在 180 天后由后台清理（运行时设置 `tombstone_retention_days` 或环境变量 `YICE_TOMBSTONE_RETENTION_DAYS` 可调，最小 180，0 表示不清理），清理会同步删除对应变更日志并记录水位；游标早于清理水位或大于最大 seq（如恢复备份/重置后）返回 `409 cursor_expired`，`details.resync_required=true` 并引导 `/sync/bootstrap`
 
 ### 6.2 快照 `GET /api/v1/sync/bootstrap`
 
@@ -408,7 +410,7 @@ v1 解析子集：显式类型前缀 `/t /m /d /e /l`（及 `/todo` 等）、货
 ### 9.2 整实例备份
 
 - CLI：`yice backup create --to <dir>`；`yice backup restore <file>`（先停服务）
-- 后台：`POST /api/v1/admin/backups` 创建；`GET /api/v1/admin/backups` 列出（显示目录、保留数、大小、时间）；服务进程内每日自动备份一次，默认保留 7 份
+- 后台：`POST /api/v1/admin/backups` 创建；`GET /api/v1/admin/backups` 列出（显示目录、保留数、大小、时间）；服务进程内每日自动备份一次（启动时检测补跑，之后每小时检查，避免进程频繁重启错过备份），默认保留 7 份
 - 容器格式（文档未规定）：`.yicebak` zip，包含 `yice.db`（`VACUUM INTO` 一致性快照）、`manifest.json`（`schema_version` 当前为 `3`、`program_version` 为 `0.4.0`、`created_at, checksum(sha256 of yice.db), contains_credentials, has_attachments`）与 `attachments/`
 - 备份包含用户密码哈希、会话、API token 哈希、加密后的 SMTP/Bark 密钥、审计；**不包含主密钥、环境变量与启动配置**
 - 恢复：校验 manifest 与 sha256 → 替换 DB（清理 WAL/SHM）→ 恢复附件 → 打开数据库时按 `yice_schema_migrations` 顺序执行未应用迁移（当前版本 3）→ 吊销全部会话与 API token → 写 `backup.restored` 审计；若缺少原主密钥，SMTP/Bark 密钥无法解密，需要重配
@@ -485,7 +487,7 @@ CGO_ENABLED=0 go build -o yice ./cmd/yice
 2. **`occurrence_key` 单列主键与跨 item 冲突**：文档写 `occurrence_key(PK)`，但又说明其由源时区本地日期/时间生成；不同 item 同一时刻会碰撞。实现生成全局唯一的不透明键 `{localKey}:{item_id}`（`localKey` 为 `YYYY-MM-DD` 或本地 `YYYY-MM-DDTHH:MM:SS`），同时满足单列 PK 与客户端不透明约定。
 3. **instant 的存储与传输**：数据库严格按文档使用 UTC 毫秒整数 + IANA 时区；HTTP JSON 使用 RFC 3339 UTC 字符串便于调试与前端消费，服务端在边界转换。
 4. **批量推送冲突的 HTTP 状态**：文档同时要求「推送逐条返回结果」与「base_rev 过期返回 409 和当前版本」。批量请求无法同时返回多个 HTTP 状态，因此 `/sync/push`、`/batch` 返回 200 + 每条 `status:"conflict"`/`error:"version_conflict"`/`current`；单资源 `PUT/DELETE` 冲突返回 409 `version_conflict` + `details.current`。
-5. **`cursor_expired` 与 `resync_required`**：统一返回 409，`code:"cursor_expired"`，`details:{"resync_required":true,"bootstrap":"/api/v1/sync/bootstrap"}`。墓碑当前不自动清理（满足至少 180 天），因此正常单调游标不会因年龄过期；仅当游标大于当前最大 seq（如恢复备份/重置）时触发。
+5. **`cursor_expired` 与 `resync_required`**：统一返回 409，`code:"cursor_expired"`，`details:{"resync_required":true,"bootstrap":"/api/v1/sync/bootstrap"}`。墓碑默认保留至少 180 天后由后台清理；游标早于清理水位或大于当前最大 seq（如恢复备份/重置）时触发，`/sync/bootstrap` 返回的 cursor 已包含清理水位。
 6. **`occurrence.state` 枚举**：文档只给出语义描述，未给字符串值；实现固定为待办 `open|done|canceled`、订阅 `unsettled|settled|skipped`、其余 `normal`。
 7. **全天/日期与定时的字段形状**：全天日程使用 `start_date`/`end_date`（半开区间）且 `starts_at/ends_at` 为 null；定时使用 `starts_at/ends_at` 且日期字段为 null。待办 `due_date` 与 `due_at` 互斥。
 8. **重复规则细节**：`until` 接受日期或 RFC3339 时间戳，统一存为日期或 UTC RFC3339 文本；`COUNT`/`UNTIL` 互斥；`BYDAY` 只允许 `WEEKLY` 且拒绝 `1MO`/`-1MO` 形式。`invalid_date_policy` 待办/日程默认 `skip`，订阅条款使用 `month_end_policy`（默认 `clamp`）。

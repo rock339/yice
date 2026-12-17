@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"yice/internal/store"
 	"yice/internal/version"
@@ -149,9 +151,23 @@ func formatAmount(minor int64) string {
 	return s
 }
 
-// csvSafe escapes spreadsheet formula injection prefixes.
+// csvSafe escapes spreadsheet formula injection prefixes, including leading
+// whitespace (spaces/tabs/full-width spaces) that spreadsheets ignore when
+// parsing a cell as a formula.
 func csvSafe(s string) string {
-	if s != "" && strings.ContainsRune("=+-@", rune(s[0])) {
+	if s == "" {
+		return s
+	}
+	first, _ := utf8.DecodeRuneInString(s)
+	if first == '\t' || first == '\r' || first == '\n' {
+		return "'" + s
+	}
+	trimmed := strings.TrimLeftFunc(s, unicode.IsSpace)
+	if trimmed == "" {
+		return s
+	}
+	r, _ := utf8.DecodeRuneInString(trimmed)
+	if strings.ContainsRune("=+-@", r) {
 		return "'" + s
 	}
 	return s

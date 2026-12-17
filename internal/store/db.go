@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	_ "time/tzdata"
 
@@ -36,6 +37,9 @@ type Store struct {
 	Dir  string
 	Key  []byte // 32-byte master key for encrypting channel secrets; never stored in DB/backup
 	FTS5 bool
+
+	// initState caches whether an owner is configured: 0 unknown, 1 no, 2 yes.
+	initState atomic.Int32
 }
 
 // defaultMaxOpenConns allows readers to proceed while a write transaction is

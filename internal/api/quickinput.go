@@ -97,14 +97,21 @@ func parseQuickInput(text string, now time.Time, tz string) quickResult {
 	// Date parsing.
 	date := ""
 	if m := reISODate.FindString(work); m != "" {
-		date = m
-		work = strings.Replace(work, m, " ", 1)
+		if _, err := time.Parse("2006-01-02", m); err == nil {
+			date = m
+			work = strings.Replace(work, m, " ", 1)
+		}
 	} else if m := reCNMonthDay.FindStringSubmatch(work); m != nil {
 		mo, _ := strconv.Atoi(m[1])
 		d, _ := strconv.Atoi(m[2])
 		if mo >= 1 && mo <= 12 && d >= 1 && d <= 31 {
-			date = time.Date(localNow.Year(), time.Month(mo), d, 0, 0, 0, 0, loc).Format("2006-01-02")
-			work = strings.Replace(work, m[0], " ", 1)
+			t := time.Date(localNow.Year(), time.Month(mo), d, 0, 0, 0, 0, loc)
+			// time.Date normalizes impossible dates (e.g. 2月31日 -> 3月3日);
+			// only accept dates that round-trip to the same month/day.
+			if int(t.Month()) == mo && t.Day() == d {
+				date = t.Format("2006-01-02")
+				work = strings.Replace(work, m[0], " ", 1)
+			}
 		}
 	} else {
 		rel := []struct {

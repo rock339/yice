@@ -110,15 +110,25 @@ func validatePassword(pw string) error {
 // ---- Instance / setup ----
 
 func (s *Store) IsInitialized(ctx context.Context) (bool, error) {
+	if v := s.initState.Load(); v != 0 {
+		return v == 2, nil
+	}
 	var owner sql.NullString
 	err := s.DB.QueryRowContext(ctx, `SELECT owner_id FROM yice_instance WHERE id=1`).Scan(&owner)
 	if errors.Is(err, sql.ErrNoRows) {
+		s.initState.Store(1)
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	return owner.Valid && owner.String != "", nil
+	initialized := owner.Valid && owner.String != ""
+	if initialized {
+		s.initState.Store(2)
+	} else {
+		s.initState.Store(1)
+	}
+	return initialized, nil
 }
 
 func (s *Store) ProjectionEpoch(ctx context.Context) (int64, error) {
@@ -283,6 +293,7 @@ func (s *Store) SetupOwner(ctx context.Context, rawToken, username, email, passw
 	if err != nil {
 		return nil, err
 	}
+	s.initState.Store(2)
 	return u, nil
 }
 
@@ -677,6 +688,7 @@ func (s *Store) DeleteOwnerAccount(ctx context.Context, userID string) (string, 
 	if err != nil {
 		return "", err
 	}
+	s.initState.Store(1)
 	_ = os.RemoveAll(s.AttachmentsDir())
 	return raw, nil
 }
@@ -733,6 +745,8 @@ func (s *Store) CreateSession(ctx context.Context, userID, clientKind, deviceNam
 
 const sessionCols = `s.id,s.user_id,COALESCE(u.username,''),COALESCE(u.email,''),s.client_kind,s.device_name,s.user_agent,s.ip,s.csrf_token,s.created_at,s.last_seen_at,s.expires_at,s.revoked_at,s.revoke_reason`
 
+const sessionAuthCols = sessionCols + `,u.role,u.status,u.created_at,u.updated_at,u.password_changed_at,u.disabled_at,u.failed_attempts,u.locked_until,u.password_hash`
+
 func scanSession(sc interface{ Scan(dest ...any) error }) (*Session, error) {
 	var sess Session
 	var revoked sql.NullString
@@ -751,25 +765,42 @@ func scanSession(sc interface{ Scan(dest ...any) error }) (*Session, error) {
 }
 
 // AuthenticateSession validates a session token, enforces status/expiry and
-// slides the session expiry within the absolute cap.
+// slides the session expiry within the absolute cap. Session and user fields
+// are loaded in one query to avoid a second lookup per authenticated request.
 func (s *Store) AuthenticateSession(ctx context.Context, rawToken string) (*Session, *User, error) {
 	now := time.Now().UTC()
-	row := s.DB.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM yice_sessions s JOIN yice_users u ON u.id=s.user_id WHERE s.token_hash=?`, auth.HashToken(rawToken))
-	sess, err := scanSession(row)
+	var sess Session
+	var revoked, disabled, locked sql.NullString
+	var u User
+	err := s.DB.QueryRowContext(ctx, `SELECT `+sessionAuthCols+` FROM yice_sessions s JOIN yice_users u ON u.id=s.user_id WHERE s.token_hash=?`, auth.HashToken(rawToken)).
+		Scan(&sess.ID, &sess.UserID, &sess.Username, &sess.UserEmail, &sess.ClientKind, &sess.DeviceName,
+			&sess.UserAgent, &sess.IP, &sess.CSRFToken, &sess.CreatedAt, &sess.LastSeenAt, &sess.ExpiresAt, &revoked, &sess.RevokeReason,
+			&u.Role, &u.Status, &u.CreatedAt, &u.UpdatedAt, &u.PasswordChangedAt, &disabled, &u.FailedAttempts, &locked, &u.PasswordHash)
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil, ErrUnauthorized
 		}
 		return nil, nil, err
+	}
+	if revoked.Valid {
+		sess.RevokedAt = &revoked.String
+	}
+	if disabled.Valid {
+		u.DisabledAt = &disabled.String
+	}
+	if locked.Valid {
+		u.LockedUntil = &locked.String
+	}
+	u.ID = sess.UserID
+	u.Username = sess.Username
+	if sess.UserEmail != "" {
+		email := sess.UserEmail
+		u.Email = &email
 	}
 	if sess.RevokedAt != nil {
 		return nil, nil, ErrSessionRevoked
 	}
 	if exp, err := time.Parse(time.RFC3339, sess.ExpiresAt); err != nil || !exp.After(now) {
-		return nil, nil, ErrUnauthorized
-	}
-	u, err := s.GetUserByID(ctx, sess.UserID)
-	if err != nil {
 		return nil, nil, ErrUnauthorized
 	}
 	if u.Status != StatusActive {
@@ -791,7 +822,7 @@ func (s *Store) AuthenticateSession(ctx context.Context, rawToken string) (*Sess
 		sess.LastSeenAt = now.Format(time.RFC3339)
 		sess.ExpiresAt = newExpS
 	}
-	return sess, u, nil
+	return &sess, &u, nil
 }
 
 type SessionFilter struct {
@@ -945,19 +976,42 @@ func scanAPIToken(sc interface{ Scan(dest ...any) error }) (*APIToken, error) {
 }
 
 func (s *Store) AuthenticateAPIToken(ctx context.Context, raw string) (*APIToken, *User, error) {
-	tok, err := scanAPIToken(s.DB.QueryRowContext(ctx, `SELECT `+apiTokenCols+` FROM yice_api_tokens WHERE token_hash=?`, auth.HashToken(raw)))
+	var tok APIToken
+	var last, exp, rev sql.NullString
+	var u User
+	var email, disabled, locked sql.NullString
+	err := s.DB.QueryRowContext(ctx, `SELECT t.id,t.user_id,t.name,t.token_prefix,t.scopes,t.created_at,t.last_seen_at,t.expires_at,t.revoked_at,
+		u.id,u.username,u.email,u.password_hash,u.role,u.status,u.created_at,u.updated_at,u.password_changed_at,u.disabled_at,u.failed_attempts,u.locked_until
+		FROM yice_api_tokens t JOIN yice_users u ON u.id=t.user_id WHERE t.token_hash=?`, auth.HashToken(raw)).
+		Scan(&tok.ID, &tok.UserID, &tok.Name, &tok.TokenPrefix, &tok.Scopes, &tok.CreatedAt, &last, &exp, &rev,
+			&u.ID, &u.Username, &email, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt, &u.UpdatedAt, &u.PasswordChangedAt, &disabled, &u.FailedAttempts, &locked)
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil, ErrUnauthorized
 		}
 		return nil, nil, err
 	}
+	if last.Valid {
+		tok.LastSeenAt = &last.String
+	}
+	if exp.Valid {
+		tok.ExpiresAt = &exp.String
+	}
+	if rev.Valid {
+		tok.RevokedAt = &rev.String
+	}
+	if email.Valid {
+		e := email.String
+		u.Email = &e
+	}
+	if disabled.Valid {
+		u.DisabledAt = &disabled.String
+	}
+	if locked.Valid {
+		u.LockedUntil = &locked.String
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	if tok.RevokedAt != nil || tok.ExpiresAt == nil || *tok.ExpiresAt <= now {
-		return nil, nil, ErrUnauthorized
-	}
-	u, err := s.GetUserByID(ctx, tok.UserID)
-	if err != nil {
 		return nil, nil, ErrUnauthorized
 	}
 	if u.Status != StatusActive {
@@ -973,7 +1027,7 @@ func (s *Store) AuthenticateAPIToken(ctx context.Context, raw string) (*APIToken
 		_, _ = s.execRetry(ctx, `UPDATE yice_api_tokens SET last_seen_at=? WHERE id=?`, now, tok.ID)
 		tok.LastSeenAt = &now
 	}
-	return tok, u, nil
+	return &tok, &u, nil
 }
 
 func (s *Store) ListAPITokens(ctx context.Context, userID string) ([]*APIToken, error) {

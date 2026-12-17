@@ -185,8 +185,19 @@ func runServe(args []string, logger *log.Logger) error {
 	sched := reminder.New(st, logger)
 	sched.Tick = cf.tick
 	go sched.Run(ctx)
-	// Lightweight background retention and daily automatic backup.
+	// Lightweight background retention (run at startup too so frequent restarts
+	// still purge) and daily automatic backup with startup catch-up.
 	go func() {
+		purge := func() {
+			_, _ = st.PurgeAudit(ctx, 180*24*time.Hour)
+			_, _ = st.PurgeExpiredIdempotency(ctx)
+			if retention := st.TombstoneRetention(ctx); retention > 0 {
+				if _, err := st.PurgeTombstones(ctx, retention); err != nil && !errors.Is(err, context.Canceled) {
+					logger.Printf("tombstone purge failed: %v", err)
+				}
+			}
+		}
+		purge()
 		t := time.NewTicker(6 * time.Hour)
 		defer t.Stop()
 		for {
@@ -194,22 +205,38 @@ func runServe(args []string, logger *log.Logger) error {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				_, _ = st.PurgeAudit(ctx, 180*24*time.Hour)
-				_, _ = st.PurgeExpiredIdempotency(ctx)
+				purge()
 			}
 		}
 	}()
 	go func() {
-		t := time.NewTicker(24 * time.Hour)
+		runDailyBackup := func() {
+			dir := st.BackupDir(ctx)
+			due, err := backup.DailyBackupDue(dir, time.Now().UTC(), 24*time.Hour)
+			if err != nil {
+				logger.Printf("daily backup check failed: %v", err)
+				return
+			}
+			if !due {
+				return
+			}
+			if _, err := backup.Create(ctx, st, dir, st.BackupRetention(ctx)); err != nil {
+				if !errors.Is(err, context.Canceled) {
+					logger.Printf("daily backup failed: %v", err)
+				}
+			}
+		}
+		// Catch up on a missed daily backup right after startup, then check
+		// hourly so a process restarted or started at any hour still backs up.
+		runDailyBackup()
+		t := time.NewTicker(time.Hour)
 		defer t.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				if _, err := backup.Create(ctx, st, st.BackupDir(ctx), st.BackupRetention(ctx)); err != nil {
-					logger.Printf("daily backup failed: %v", err)
-				}
+				runDailyBackup()
 			}
 		}
 	}()

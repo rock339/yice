@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -241,7 +242,22 @@ func jsonFieldName(field string) string {
 	return field
 }
 
+func requireJSONContentType(r *http.Request) error {
+	ct := r.Header.Get("Content-Type")
+	if ct == "" {
+		return &apiError{status: http.StatusUnsupportedMediaType, code: "unsupported_media_type", message: "Content-Type must be application/json"}
+	}
+	mt, _, err := mime.ParseMediaType(ct)
+	if err != nil || (mt != "application/json" && !strings.HasSuffix(mt, "+json")) {
+		return &apiError{status: http.StatusUnsupportedMediaType, code: "unsupported_media_type", message: "Content-Type must be application/json"}
+	}
+	return nil
+}
+
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
+	if err := requireJSONContentType(r); err != nil {
+		return err
+	}
 	if limit <= 0 {
 		limit = 2 << 20
 	}
@@ -832,8 +848,8 @@ func parseIfMatchRev(r *http.Request) (int64, error) {
 		return 0, &apiError{status: http.StatusBadRequest, code: "if_match_required", message: "If-Match header with rev is required"}
 	}
 	raw = strings.Trim(raw, `"`)
-	var rev int64
-	if _, err := fmt.Sscanf(raw, "%d", &rev); err != nil || rev <= 0 {
+	rev, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || rev <= 0 {
 		return 0, invalidFieldRequest("If-Match", "invalid If-Match rev")
 	}
 	return rev, nil

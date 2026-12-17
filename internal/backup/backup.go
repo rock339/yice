@@ -182,6 +182,37 @@ func Create(ctx context.Context, st *store.Store, dir string, retention int) (*B
 	return b, nil
 }
 
+// DailyBackupDue reports whether a daily backup is due at now: true when dir
+// has no bundle yet, or when the newest bundle is at least interval old
+// (default 24h). Checking this at startup compensates for processes that do
+// not stay running across a full ticker interval.
+func DailyBackupDue(dir string, now time.Time, interval time.Duration) (bool, error) {
+	if interval <= 0 {
+		interval = 24 * time.Hour
+	}
+	bundles, err := List(dir)
+	if err != nil {
+		return false, err
+	}
+	if len(bundles) == 0 {
+		return true, nil
+	}
+	var newest time.Time
+	for _, b := range bundles {
+		t, err := time.Parse(time.RFC3339, b.ModTime)
+		if err != nil {
+			continue
+		}
+		if t.After(newest) {
+			newest = t
+		}
+	}
+	if newest.IsZero() {
+		return true, nil
+	}
+	return !now.Before(newest.Add(interval)), nil
+}
+
 // List returns backup bundles in dir sorted newest first.
 func List(dir string) ([]*Bundle, error) {
 	entries, err := os.ReadDir(dir)

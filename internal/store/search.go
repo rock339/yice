@@ -69,8 +69,10 @@ func findRuneHighlights(text, q string) []SearchHighlight {
 		}
 		byteStart := offset + idx
 		byteEnd := byteStart + len(lq)
-		startRune := utf8.RuneCountInString(text[:byteStart])
-		endRune := startRune + utf8.RuneCountInString(text[byteStart:byteEnd])
+		// strings.ToLower maps runes 1:1 but may change byte lengths (e.g. İ),
+		// so rune offsets must be computed on the lowered string, not on text.
+		startRune := utf8.RuneCountInString(ltext[:byteStart])
+		endRune := startRune + utf8.RuneCountInString(ltext[byteStart:byteEnd])
 		out = append(out, SearchHighlight{Field: "body_md", Start: startRune, End: endRune})
 		offset = byteEnd
 		if len(out) >= 8 {
@@ -98,7 +100,7 @@ func snippetAround(body, q string, maxRunes int) string {
 		return string(runes[:maxRunes]) + "…"
 	}
 	byteStart := idx
-	runeStart := utf8.RuneCountInString(body[:byteStart])
+	runeStart := utf8.RuneCountInString(lbody[:byteStart])
 	start := runeStart - maxRunes/2
 	if start < 0 {
 		start = 0
@@ -140,11 +142,33 @@ func (s *Store) Search(ctx context.Context, ownerID string, f SearchQuery) (*Sea
 	if useFTS {
 		backend = "fts5_trigram"
 	}
-	joins := `LEFT JOIN yice_todos t ON t.item_id=i.id
-		LEFT JOIN yice_diaries d ON d.item_id=i.id
-		LEFT JOIN yice_events e ON e.item_id=i.id
-		LEFT JOIN yice_ledger_entries l ON l.item_id=i.id
-		LEFT JOIN yice_subscriptions s ON s.item_id=i.id`
+	needT, needD, needE, needL, needS := false, false, false, false, false
+	if f.From != "" || f.To != "" {
+		needT, needD, needE, needL, needS = true, true, true, true, true
+	}
+	if f.Status != "" {
+		needT, needS = true, true
+	}
+	if f.Direction != "" || f.AmountMin != nil || f.AmountMax != nil {
+		needL = true
+	}
+	joinParts := make([]string, 0, 5)
+	if needT {
+		joinParts = append(joinParts, `LEFT JOIN yice_todos t ON t.item_id=i.id`)
+	}
+	if needD {
+		joinParts = append(joinParts, `LEFT JOIN yice_diaries d ON d.item_id=i.id`)
+	}
+	if needE {
+		joinParts = append(joinParts, `LEFT JOIN yice_events e ON e.item_id=i.id`)
+	}
+	if needL {
+		joinParts = append(joinParts, `LEFT JOIN yice_ledger_entries l ON l.item_id=i.id`)
+	}
+	if needS {
+		joinParts = append(joinParts, `LEFT JOIN yice_subscriptions s ON s.item_id=i.id`)
+	}
+	joins := strings.Join(joinParts, " ")
 	where := []string{`i.owner_id=?`, `i.deleted_at IS NULL`}
 	args := []any{ownerID}
 	if q != "" {

@@ -540,30 +540,47 @@ func (s *Server) handleAdminAuditExport(w http.ResponseWriter, r *http.Request) 
 	if format == "" {
 		format = "json"
 	}
-	s.audit(r, info, "audit.exported", "audit", "", "success", "", format)
+	if format != "csv" && format != "json" {
+		validationFailed(w, r, "format", "format must be csv or json")
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
+	var writeErr error
 	switch format {
 	case "csv":
 		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 		w.Header().Set("Content-Disposition", `attachment; filename="yice-audit.csv"`)
 		cw := csv.NewWriter(w)
-		_ = cw.Write([]string{"id", "created_at", "actor_type", "actor_id", "action", "target_type", "target_id", "result", "reason_code", "ip", "user_agent", "detail"})
+		if err := cw.Write([]string{"id", "created_at", "actor_type", "actor_id", "action", "target_type", "target_id", "result", "reason_code", "ip", "user_agent", "detail"}); err != nil {
+			writeErr = err
+			break
+		}
 		for _, a := range logs {
-			_ = cw.Write([]string{
+			if err := cw.Write([]string{
 				strconv.FormatInt(a.ID, 10), a.CreatedAt, a.ActorType, a.ActorID, a.Action,
 				a.TargetType, a.TargetID, a.Result, a.ReasonCode, a.IP, a.UserAgent, a.Detail,
-			})
+			}); err != nil {
+				writeErr = err
+				break
+			}
 		}
 		cw.Flush()
+		if writeErr == nil {
+			writeErr = cw.Error()
+		}
 	case "json":
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Content-Disposition", `attachment; filename="yice-audit.json"`)
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(map[string]any{"exported_at": store.Now(), "logs": logs})
-	default:
-		validationFailed(w, r, "format", "format must be csv or json")
+		writeErr = enc.Encode(map[string]any{"exported_at": store.Now(), "logs": logs})
 	}
+	if writeErr != nil {
+		s.Logger.Printf("request_id=%s method=%s path=%s audit export failed: %v", requestIDFrom(r), r.Method, r.URL.Path, writeErr)
+		s.audit(r, info, "audit.exported", "audit", "", "failure", "export_failed", format)
+		return
+	}
+	s.audit(r, info, "audit.exported", "audit", "", "success", "", format)
 }
 
 func (s *Server) handleAdminListBackups(w http.ResponseWriter, r *http.Request) {

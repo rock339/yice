@@ -14,41 +14,42 @@ func exportHeaders(w http.ResponseWriter, contentType, filename string) {
 	w.Header().Set("Cache-Control", "no-store")
 }
 
+func (s *Server) finishExport(r *http.Request, info *AuthInfo, action, detail string, err error) {
+	if err == nil {
+		s.audit(r, info, action, "user", info.User.ID, "success", "", detail)
+		return
+	}
+	s.Logger.Printf("request_id=%s method=%s path=%s %s failed: %v", requestIDFrom(r), r.Method, r.URL.Path, action, err)
+	s.audit(r, info, action, "user", info.User.ID, "failure", "export_failed", detail)
+}
+
 func (s *Server) handleExportJSON(w http.ResponseWriter, r *http.Request) {
 	info := authFrom(r)
 	includeDeleted := r.URL.Query().Get("include_deleted") == "1" || r.URL.Query().Get("include_deleted") == "true"
-	s.audit(r, info, "export.json", "user", info.User.ID, "success", "", "")
 	exportHeaders(w, "application/json; charset=utf-8", "yice-export.json")
-	if err := export.WriteJSON(r.Context(), s.Store, info.User.ID, includeDeleted, w); err != nil {
-		s.Logger.Printf("request_id=%s export json failed: %v", requestIDFrom(r), err)
-	}
+	err := export.WriteJSON(r.Context(), s.Store, info.User.ID, includeDeleted, w)
+	s.finishExport(r, info, "export.json", "", err)
 }
 
 func (s *Server) handleExportLedgerCSV(w http.ResponseWriter, r *http.Request) {
 	info := authFrom(r)
-	s.audit(r, info, "export.ledger_csv", "user", info.User.ID, "success", "", "")
 	exportHeaders(w, "text/csv; charset=utf-8", "ledger_entries.csv")
-	if err := export.WriteLedgerCSV(r.Context(), s.Store, info.User.ID, w); err != nil {
-		s.Logger.Printf("request_id=%s export ledger csv failed: %v", requestIDFrom(r), err)
-	}
+	err := export.WriteLedgerCSV(r.Context(), s.Store, info.User.ID, w)
+	s.finishExport(r, info, "export.ledger_csv", "", err)
 }
 
 func (s *Server) handleExportSubscriptionsCSV(w http.ResponseWriter, r *http.Request) {
 	info := authFrom(r)
-	s.audit(r, info, "export.subscriptions_csv", "user", info.User.ID, "success", "", "")
 	exportHeaders(w, "text/csv; charset=utf-8", "subscriptions.csv")
-	if err := export.WriteSubscriptionsCSV(r.Context(), s.Store, info.User.ID, w); err != nil {
-		s.Logger.Printf("request_id=%s export subscriptions csv failed: %v", requestIDFrom(r), err)
-	}
+	err := export.WriteSubscriptionsCSV(r.Context(), s.Store, info.User.ID, w)
+	s.finishExport(r, info, "export.subscriptions_csv", "", err)
 }
 
 func (s *Server) handleExportTodosCSV(w http.ResponseWriter, r *http.Request) {
 	info := authFrom(r)
-	s.audit(r, info, "export.todos_csv", "user", info.User.ID, "success", "", "")
 	exportHeaders(w, "text/csv; charset=utf-8", "todos.csv")
-	if err := export.WriteTodosCSV(r.Context(), s.Store, info.User.ID, w); err != nil {
-		s.Logger.Printf("request_id=%s export todos csv failed: %v", requestIDFrom(r), err)
-	}
+	err := export.WriteTodosCSV(r.Context(), s.Store, info.User.ID, w)
+	s.finishExport(r, info, "export.todos_csv", "", err)
 }
 
 func (s *Server) handleExportICAL(w http.ResponseWriter, r *http.Request) {
@@ -81,11 +82,9 @@ func (s *Server) handleExportICAL(w http.ResponseWriter, r *http.Request) {
 		validationFailed(w, r, "to", "ical range must not exceed 2 years")
 		return
 	}
-	s.audit(r, info, "export.ical", "user", info.User.ID, "success", "", from+".."+to)
 	exportHeaders(w, "text/calendar; charset=utf-8", "yice-"+from+"_"+to+".ics")
-	if err := export.WriteICS(r.Context(), s.Store, info.User.ID, from, to, w); err != nil {
-		s.Logger.Printf("request_id=%s export ical failed: %v", requestIDFrom(r), err)
-	}
+	err = export.WriteICS(r.Context(), s.Store, info.User.ID, from, to, w)
+	s.finishExport(r, info, "export.ical", from+".."+to, err)
 }
 
 var _ = store.Now

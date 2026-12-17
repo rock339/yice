@@ -390,9 +390,11 @@ func (s *Store) SyncBootstrap(ctx context.Context, ownerID string) (*BootstrapRe
 			return err
 		}
 
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq),0) FROM yice_change_log WHERE owner_id=?`, ownerID).Scan(&res.Cursor); err != nil {
+		maxSeq, _, err := changeLogState(ctx, tx, ownerID)
+		if err != nil {
 			return err
 		}
+		res.Cursor = maxSeq
 		return tx.QueryRowContext(ctx, `SELECT projection_epoch FROM yice_instance WHERE id=1`).Scan(&res.ProjectionEpoch)
 	})
 	return res, err
@@ -410,11 +412,11 @@ func (s *Store) SyncPull(ctx context.Context, ownerID string, cursor int64, limi
 	if limit > 500 {
 		return nil, cursor, false, 0, fmt.Errorf("%w: limit must be between 1 and 500", ErrInvalid)
 	}
-	maxSeq, err := s.maxChangeSeq(ctx, ownerID)
+	maxSeq, purgedThrough, err := changeLogState(ctx, s.DB, ownerID)
 	if err != nil {
 		return nil, cursor, false, 0, err
 	}
-	if cursor > maxSeq {
+	if cursor < purgedThrough || cursor > maxSeq {
 		return nil, cursor, false, 0, ErrCursorExpired
 	}
 	rows, err := s.DB.QueryContext(ctx, `SELECT seq,entity_kind,entity_id,rev,op,changed_at FROM yice_change_log
@@ -513,9 +515,27 @@ func (s *Store) SyncPull(ctx context.Context, ownerID string, cursor int64, limi
 	return out, next, hasMore, epoch, nil
 }
 
+// changeLogState returns the effective max cursor (max live seq and purge
+// watermark) plus the purged-through watermark in one round trip.
+func changeLogState(ctx context.Context, q dbTX, ownerID string) (maxSeq, purged int64, err error) {
+	err = q.QueryRowContext(ctx, `SELECT
+		COALESCE((SELECT MAX(seq) FROM yice_change_log WHERE owner_id=?),0),
+		COALESCE((SELECT CAST(value AS INTEGER) FROM yice_runtime_settings WHERE key=?),0)`,
+		ownerID, runtimeChangeLogPurgedThroughSeq).Scan(&maxSeq, &purged)
+	if err != nil {
+		return 0, 0, err
+	}
+	if purged < 0 {
+		purged = 0
+	}
+	if purged > maxSeq {
+		maxSeq = purged
+	}
+	return maxSeq, purged, nil
+}
+
 func (s *Store) maxChangeSeq(ctx context.Context, ownerID string) (int64, error) {
-	var maxSeq int64
-	err := s.DB.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq),0) FROM yice_change_log WHERE owner_id=?`, ownerID).Scan(&maxSeq)
+	maxSeq, _, err := changeLogState(ctx, s.DB, ownerID)
 	return maxSeq, err
 }
 
