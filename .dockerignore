@@ -8,3 +8,4 @@ data
 *.db-shm
 *.yicebak
 .uploads
+web/admin/node_modules

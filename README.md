@@ -14,6 +14,11 @@
 要求 Go 1.25+。
 
 ```bash
+# 构建管理后台（React + Vite，产物写入 internal/web/static 供 go:embed 内嵌）
+cd web/admin && npm ci && npm run build
+cd ../..
+# 或在仓库根目录执行 make admin（等价于 cd web/admin && npm ci && npm run build）
+
 # 构建
 go build ./...
 go build -o yice ./cmd/yice
