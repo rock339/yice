@@ -1,0 +1,4 @@
+web/admin/node_modules/
+web/admin/.vite/
+web/admin/dist/
+*.tsbuildinfo
