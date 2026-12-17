@@ -160,8 +160,8 @@ func TestPolishVersionSourcesAgree(t *testing.T) {
 		t.Fatalf("version sources disagree: version=%q api=%q backup=%q export=%q",
 			version.Version, api.Version, backup.ProgramVersion, export.ProgramVersion)
 	}
-	if store.SchemaVersion != 2 {
-		t.Fatalf("SchemaVersion=%d want 2", store.SchemaVersion)
+	if store.SchemaVersion != 3 {
+		t.Fatalf("SchemaVersion=%d want 3", store.SchemaVersion)
 	}
 	e := newTestEnv(t)
 	anon := newClient(t, e.ts.URL)

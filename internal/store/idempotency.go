@@ -37,7 +37,7 @@ func (s *Store) GetIdempotency(ctx context.Context, ownerID, key, route string) 
 		return nil, err
 	}
 	if expires <= Now() {
-		_, _ = s.DB.ExecContext(ctx, `DELETE FROM yice_idempotency WHERE owner_id=? AND key=? AND route=?`, ownerID, key, route)
+		_, _ = s.execRetry(ctx, `DELETE FROM yice_idempotency WHERE owner_id=? AND key=? AND route=?`, ownerID, key, route)
 		return nil, ErrNotFound
 	}
 	return &r, nil
@@ -54,7 +54,7 @@ func (s *Store) ClaimIdempotency(ctx context.Context, ownerID, key, route, reque
 	for attempt := 0; attempt < 2; attempt++ {
 		now := time.Now().UTC()
 		expires := now.Add(ttl).Format(time.RFC3339)
-		_, err := s.DB.ExecContext(ctx, `INSERT INTO yice_idempotency(owner_id,key,route,request_hash,response_status,response_body,expires_at,status)
+		_, err := s.execRetry(ctx, `INSERT INTO yice_idempotency(owner_id,key,route,request_hash,response_status,response_body,expires_at,status)
 			VALUES(?,?,?,?,0,'',?,'processing')`, ownerID, key, route, requestHash, expires)
 		if err == nil {
 			return &IdempotencyClaim{Acquired: true}, nil
@@ -75,7 +75,7 @@ func (s *Store) ClaimIdempotency(ctx context.Context, ownerID, key, route, reque
 		existingHash = r.RequestHash
 		r.State = state
 		if expiresAt <= Now() {
-			if _, delErr := s.DB.ExecContext(ctx, `DELETE FROM yice_idempotency WHERE owner_id=? AND key=? AND route=? AND expires_at<=?`, ownerID, key, route, Now()); delErr != nil {
+			if _, delErr := s.execRetry(ctx, `DELETE FROM yice_idempotency WHERE owner_id=? AND key=? AND route=? AND expires_at<=?`, ownerID, key, route, Now()); delErr != nil {
 				return nil, delErr
 			}
 			continue
@@ -99,7 +99,7 @@ func (s *Store) CompleteIdempotency(ctx context.Context, ownerID, key, route, re
 		ttl = 30 * 24 * time.Hour
 	}
 	now := time.Now().UTC()
-	res, err := s.DB.ExecContext(ctx, `UPDATE yice_idempotency
+	res, err := s.execRetry(ctx, `UPDATE yice_idempotency
 		SET response_status=?, response_body=?, expires_at=?, status='completed'
 		WHERE owner_id=? AND key=? AND route=? AND request_hash=? AND status='processing'`,
 		status, string(body), now.Add(ttl).Format(time.RFC3339), ownerID, key, route, requestHash)
@@ -119,7 +119,7 @@ func (s *Store) CompleteIdempotency(ctx context.Context, ownerID, key, route, re
 // ReleaseIdempotency removes an unfinished processing placeholder after a
 // failed (non-2xx) request so the key can be retried.
 func (s *Store) ReleaseIdempotency(ctx context.Context, ownerID, key, route, requestHash string) error {
-	_, err := s.DB.ExecContext(ctx, `DELETE FROM yice_idempotency
+	_, err := s.execRetry(ctx, `DELETE FROM yice_idempotency
 		WHERE owner_id=? AND key=? AND route=? AND request_hash=? AND status='processing'`,
 		ownerID, key, route, requestHash)
 	return err
@@ -131,7 +131,7 @@ func (s *Store) PutIdempotency(ctx context.Context, ownerID, key, route, request
 		ttl = 30 * 24 * time.Hour
 	}
 	now := time.Now().UTC()
-	_, err := s.DB.ExecContext(ctx, `INSERT INTO yice_idempotency(owner_id,key,route,request_hash,response_status,response_body,expires_at,status)
+	_, err := s.execRetry(ctx, `INSERT INTO yice_idempotency(owner_id,key,route,request_hash,response_status,response_body,expires_at,status)
 		VALUES(?,?,?,?,?,?,?,'completed')
 		ON CONFLICT(owner_id,key,route) DO UPDATE SET request_hash=excluded.request_hash, response_status=excluded.response_status,
 		  response_body=excluded.response_body, expires_at=excluded.expires_at, status='completed'`,

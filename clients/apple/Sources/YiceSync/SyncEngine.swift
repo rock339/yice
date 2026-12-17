@@ -101,7 +101,7 @@ public actor SyncEngine {
 
         let pending = await store.pendingOutbox()
         if !pending.isEmpty {
-            try await pushPending(pending, client: client, report: &report)
+            try await pushPending(client: client, report: &report)
         }
 
         try await pullChanges(client: client, report: &report)
@@ -172,8 +172,38 @@ public actor SyncEngine {
 
     // MARK: - Push
 
-    private func pushPending(_ pending: [OutboxMutation], client: YiceAPIClient, report: inout SyncReport) async throws {
-        let mutations = try pending.map { try makeMutation($0) }
+    private func pushPending(client: YiceAPIClient, report: inout SyncReport) async throws {
+        let encoder = JSONEncoder()
+        while true {
+            let allPending = await store.pendingOutbox()
+            if allPending.isEmpty { return }
+            var batch: [OutboxMutation] = []
+            var mutations: [SyncMutation] = []
+            var estimatedBytes = 64
+            for mutation in allPending {
+                let built = try makeMutation(mutation)
+                let size = (try? encoder.encode(built).count) ?? 0
+                // 服务端限制单批 ≤500 mutations / 12 MiB；客户端按 8 MiB 保守切批。
+                if !batch.isEmpty && (batch.count >= 500 || estimatedBytes + size + 1 > 8 * 1024 * 1024) {
+                    break
+                }
+                batch.append(mutation)
+                mutations.append(built)
+                estimatedBytes += size + 1
+            }
+            let hadMore = batch.count < allPending.count
+            let shouldContinue = try await pushBatch(batch, mutations: mutations, client: client, report: &report)
+            if !shouldContinue || !hadMore { return }
+        }
+    }
+
+    /// 返回 false 表示本批有缺失结果/已中断，本轮不再继续下一批。
+    private func pushBatch(
+        _ pending: [OutboxMutation],
+        mutations: [SyncMutation],
+        client: YiceAPIClient,
+        report: inout SyncReport
+    ) async throws -> Bool {
         let key: String
         if let storedKey = await store.pendingPushKey() {
             key = storedKey
@@ -186,11 +216,40 @@ public actor SyncEngine {
         let response: SyncPushResponse
         do {
             response = try await client.push(SyncPushRequest(mutations: mutations), idempotencyKey: key)
-        } catch let transportError {
+        } catch let error as YiceAPIError {
+            let message = error.errorDescription ?? String(describing: error)
             let opIDs = Set(pending.map { $0.opID })
-            let message = (transportError as? LocalizedError)?.errorDescription ?? String(describing: transportError)
-            try await store.markOutboxTransportFailure(opIDs: opIDs, error: message)
-            throw transportError
+            switch error {
+            case .transport(_), .decoding(_):
+                try await store.markOutboxTransportFailure(opIDs: opIDs, error: message)
+                throw error
+            case .unauthorized(_, _), .forbidden(_, _), .csrfFailed(_), .setupRequired, .sessionRevoked, .accountDisabled, .notConfigured, .invalidURL(_):
+                // 认证/配置问题：保持 pending 原样，修复配置或重新登录后可重试。
+                throw error
+            case .http(let status, let code, _):
+                if status >= 500 || status == 429 || status == 408 {
+                    try await store.markOutboxTransportFailure(opIDs: opIDs, error: message)
+                    throw error
+                }
+                if status == 409 && code == YiceErrorCode.idempotencyConflict.rawValue {
+                    try await store.setPendingPushKey(nil)
+                    throw error
+                }
+                // 其余请求级 4xx（非法请求/载荷过大等）原样重试必然再次失败，
+                // 标记 rejected 暴露给用户，避免 outbox 永久卡死。
+                for item in pending {
+                    try await store.markOutboxRejected(opID: item.opID, error: message)
+                }
+                report.rejected += pending.count
+                throw error
+            default:
+                try await store.markOutboxTransportFailure(opIDs: opIDs, error: message)
+                throw error
+            }
+        } catch {
+            let message = (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+            try await store.markOutboxTransportFailure(opIDs: Set(pending.map { $0.opID }), error: message)
+            throw error
         }
 
         try await store.setProjectionEpoch(response.projectionEpoch)
@@ -240,9 +299,13 @@ public actor SyncEngine {
                 opIDs: Set(missing),
                 error: "服务端未返回该 op_id 的结果"
             )
-            // 已处理项已移出 outbox，下一批请求体与本次不同，需换新的 Idempotency-Key。
+            // 本批已处理项可能已移出 outbox，下一批请求体不同，必须换新的幂等键。
             try await store.setPendingPushKey(nil)
+            return false
         }
+        // 无论后面是否还有下一批，本批结束后下一请求体都会变化，清空批量幂等键。
+        try await store.setPendingPushKey(nil)
+        return true
     }
 
     private func mutationKind(_ pending: [OutboxMutation], opID: String) -> String? {

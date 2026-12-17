@@ -1,6 +1,6 @@
 # Apple 客户端（clients/apple）— Xcode / 真机验证清单
 
-本目录是 Swift Package（Swift 5.9，iOS 17+ / macOS 14+）。本次服务端打磨**未改动任何 Swift 实现**；鉴于当前 Linux 环境没有 `xcodebuild`/`swiftc`/Swift 工具链，以下列出必须在 macOS + Xcode 15+ 上收口的验证项，以及静态梳理发现的待确认点。
+本目录是 Swift Package（Swift 5.9，iOS 17+ / macOS 14+）。第三批服务端打磨未改动 Swift 实现；第四批静态深挖**仅修改了不依赖 Apple 框架的 Domain/Store/Sync 文件**（UUIDv7、契约映射、outbox 状态机、日期/金额边界等，详见 git 历史），UI 层只记录未改。当前 Linux 环境没有 `xcodebuild`/`swift`，以下列出必须在 macOS + Xcode 15+ 上收口的验证项，以及静态梳理发现的待确认点。
 
 ## 1. 当前环境与编译状态（未验证）
 
@@ -10,7 +10,7 @@
 | 源码规模 | 48 个 `.swift` 文件（另有 `Package.swift`），全部未在本环境编译 |
 | Target 归属 | `YiceDomain` 7、`YiceStore` 3、`YiceSync` 5、`YiceProjection` 4、`YiceUI` 23、`Apps/iOS` 1、`Apps/macOS` 1、`Tests/YiceKitTests` 4（`Package.swift` 已显式排除两个 `Info.plist`） |
 | 测试覆盖边界 | `YiceKitTests` 依赖仅包含 `YiceDomain / YiceStore / YiceSync / YiceProjection`，**不包含 `YiceUI` 与两个 App target**；`YiceUI` 下 23 个视图/状态文件与 `Apps/*` 不会被 `swift test` 编译，必须用 Xcode 构建 `YiceIOS` / `YiceMacOS` scheme 验证 |
-| 已存在但未跑过的测试 | `Tests/YiceKitTests/{ProjectionTests,QuickInputParserTests,StoreTests,SyncTests}.swift` 全部未在本环境运行；其中 `SyncTests` 含第一批新增的 `testLocalIDUsesUUIDv7AndCreateMutationAccepted` 与 `testSubscriptionUpdateOmitsTermsAndMapsStatus` |
+| 已存在但未跑过的测试 | `Tests/YiceKitTests/{ProjectionTests,QuickInputParserTests,StoreTests,SyncTests}.swift` 全部未在本环境运行；其中 `SyncTests` 含 `testLocalIDUsesUUIDv7AndCreateMutationAccepted`、`testSubscriptionUpdateOmitsTermsAndMapsStatus`；`StoreTests` 第四批新增 `testDeleteUnsyncedLocalEntryCancelsPendingCreate`、`testResolveConflictClearsPendingPushKey`、`testBootstrapDoesNotResurrectPendingDelete`、`testEditDuringPushKeepsPendingAndAdvancesBaseRev`、`testNoopBatchPreservesUndoSlot`（均待 Xcode/swift test 验证） |
 | 仅编译不一定被执行的文件 | `Sources/YiceStore/DemoSeed.swift`（预览/演示数据，属 `YiceStore` target）；`QuickInput` 面板、菜单栏、`Apps/*` 壳代码无自动化测试 |
 
 ### 建议的首次构建/测试命令（macOS）

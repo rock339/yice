@@ -31,7 +31,11 @@ enum SyncItemMapper {
             let isDateOnly = entry.isAllDay || payload.dueDate.map { isMidnight($0, calendar: calendar) } == true
             let due = payload.dueDate
             item.listID = payload.listID
-            item.status = entry.isCompleted ? "done" : "open"
+            if payload.isCanceled == true {
+                item.status = "canceled"
+            } else {
+                item.status = entry.isCompleted ? "done" : "open"
+            }
             item.dueDate = isDateOnly ? due.map { DayKey(date: $0, calendar: calendar).isoString } : nil
             item.dueAt = isDateOnly ? nil : due.map { YiceTimestamp(date: $0) }
             item.dueTZ = tz
@@ -52,12 +56,18 @@ enum SyncItemMapper {
         case .event(let payload):
             item.bodyMd = payload.notes
             let startDay = DayKey(date: payload.start, calendar: calendar)
-            let endDay: DayKey? = payload.end.map { DayKey(date: $0, calendar: calendar) }
             item.startsAt = payload.isAllDay ? nil : YiceTimestamp(date: payload.start)
             item.endsAt = payload.isAllDay ? nil : payload.end.map { YiceTimestamp(date: $0) }
-            // end_date 为半开区间；界面侧按含尾日期展示。
-            item.startDate = payload.isAllDay ? startDay.isoString : nil
-            item.endDate = payload.isAllDay ? (endDay ?? startDay.adding(days: 1, calendar: calendar)).isoString : nil
+            if payload.isAllDay {
+                // UI payload.end 为「含尾最后一天」；服务端 end_date 为半开区间，需 +1 天。
+                let inclusiveEnd = payload.end.map { DayKey(date: $0, calendar: calendar) }
+                let exclusiveEnd = max(inclusiveEnd ?? startDay, startDay).adding(days: 1, calendar: calendar)
+                item.startDate = startDay.isoString
+                item.endDate = exclusiveEnd.isoString
+            } else {
+                item.startDate = nil
+                item.endDate = nil
+            }
             item.allDay = payload.isAllDay
             item.tz = tz
             item.location = payload.location
@@ -132,18 +142,20 @@ enum SyncItemMapper {
             let due = item.dueDate.flatMap { DayKey(isoString: $0)?.date(calendar: calendar) }
                 ?? item.dueAt?.date
             let completedAt = item.completedAt?.date
-            let completed = (item.status == "done" || item.status == "completed") || completedAt != nil
+            let canceled = item.status == "canceled"
+            let completed = !canceled && ((item.status == "done" || item.status == "completed") || completedAt != nil)
             let todoPayload = TodoPayload(
                 listID: item.listID,
                 dueDate: due,
                 recurrence: item.recurrence.map { mapRecurrenceReverse($0) },
                 notes: item.bodyMd,
-                completedAt: completedAt
+                completedAt: completedAt,
+                isCanceled: canceled ? true : nil
             )
             var entry = common
             entry.kind = .todo
             entry.timelineDate = due ?? createdAt
-            entry.isAllDay = item.dueAt == nil
+            entry.isAllDay = due != nil && item.dueAt == nil
             entry.isCompleted = completed
             entry.isImportant = (item.priority ?? 0) > 0
             entry.payload = .todo(todoPayload)
@@ -163,20 +175,28 @@ enum SyncItemMapper {
             return entry
 
         case .event:
+            let isAllDay = item.allDay ?? (item.startsAt == nil)
             let start = item.startsAt?.date
                 ?? item.startDate.flatMap { DayKey(isoString: $0) }?.date(calendar: calendar)
                 ?? createdAt
-            let end: Date? = item.endsAt?.date
+            let rawEnd: Date? = item.endsAt?.date
                 ?? item.endDate.flatMap { DayKey(isoString: $0) }?.date(calendar: calendar)
+            // 服务端全天 end_date 是半开区间；本地 Entry/EventPayload 使用含尾最后一天。
+            let end: Date? = isAllDay ? rawEnd.map { lastDay in
+                let exclusiveDay = DayKey(date: lastDay, calendar: calendar)
+                let inclusive = exclusiveDay.adding(days: -1, calendar: calendar)
+                let startDay = DayKey(date: start, calendar: calendar)
+                return max(inclusive, startDay).date(calendar: calendar)
+            } : rawEnd
             var entry = common
             entry.kind = .event
             entry.timelineDate = start
-            entry.endDate = item.allDay == true ? nil : end
-            entry.isAllDay = item.allDay ?? (item.startsAt == nil)
+            entry.endDate = end
+            entry.isAllDay = isAllDay
             entry.payload = .event(EventPayload(
                 start: start,
-                end: item.allDay == true ? nil : end,
-                isAllDay: item.allDay ?? (item.startsAt == nil),
+                end: end,
+                isAllDay: isAllDay,
                 location: item.location,
                 notes: item.bodyMd
             ))
@@ -230,9 +250,11 @@ enum SyncItemMapper {
                 note: item.bodyMd,
                 remoteVersion: item.rev
             )
+            // 保留服务端 start_date，避免后续更新被改写为 createdAt 的日期。
+            let startDate = item.startDate.flatMap { DayKey(isoString: $0)?.date(calendar: calendar) }
             var entry = common
             entry.kind = .subscription
-            entry.timelineDate = nil
+            entry.timelineDate = startDate ?? createdAt
             entry.isAllDay = true
             entry.payload = .subscription(subscription)
             return entry

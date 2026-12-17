@@ -24,9 +24,12 @@ func (s *Server) handleListAttachments(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) {
 	info := authFrom(r)
 	r.Body = http.MaxBytesReader(w, r.Body, store.MaxAttachmentBytes+1<<20)
-	if err := r.ParseMultipartForm(store.MaxAttachmentBytes + 1<<20); err != nil {
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
 		validationFailed(w, r, "file", "multipart/form-data with item_id and file is required")
 		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
 	}
 	itemID := r.FormValue("item_id")
 	file, hdr, err := r.FormFile("file")

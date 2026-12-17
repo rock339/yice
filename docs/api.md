@@ -409,9 +409,9 @@ v1 解析子集：显式类型前缀 `/t /m /d /e /l`（及 `/todo` 等）、货
 
 - CLI：`yice backup create --to <dir>`；`yice backup restore <file>`（先停服务）
 - 后台：`POST /api/v1/admin/backups` 创建；`GET /api/v1/admin/backups` 列出（显示目录、保留数、大小、时间）；服务进程内每日自动备份一次，默认保留 7 份
-- 容器格式（文档未规定）：`.yicebak` zip，包含 `yice.db`（`VACUUM INTO` 一致性快照）、`manifest.json`（`schema_version` 当前为 `2`、`program_version` 为 `0.4.0`、`created_at, checksum(sha256 of yice.db), contains_credentials, has_attachments`）与 `attachments/`
+- 容器格式（文档未规定）：`.yicebak` zip，包含 `yice.db`（`VACUUM INTO` 一致性快照）、`manifest.json`（`schema_version` 当前为 `3`、`program_version` 为 `0.4.0`、`created_at, checksum(sha256 of yice.db), contains_credentials, has_attachments`）与 `attachments/`
 - 备份包含用户密码哈希、会话、API token 哈希、加密后的 SMTP/Bark 密钥、审计；**不包含主密钥、环境变量与启动配置**
-- 恢复：校验 manifest 与 sha256 → 替换 DB（清理 WAL/SHM）→ 恢复附件 → 打开数据库时按 `yice_schema_migrations` 顺序执行未应用迁移（当前版本 2）→ 吊销全部会话与 API token → 写 `backup.restored` 审计；若缺少原主密钥，SMTP/Bark 密钥无法解密，需要重配
+- 恢复：校验 manifest 与 sha256 → 替换 DB（清理 WAL/SHM）→ 恢复附件 → 打开数据库时按 `yice_schema_migrations` 顺序执行未应用迁移（当前版本 3）→ 吊销全部会话与 API token → 写 `backup.restored` 审计；若缺少原主密钥，SMTP/Bark 密钥无法解密，需要重配
 - 删除账号不会清理历史备份；数据库文件页需 `VACUUM` 回收
 
 ## 10. 管理后台（`/admin/*`）
@@ -473,7 +473,7 @@ CGO_ENABLED=0 go build -o yice ./cmd/yice
 | `yice_items` + `yice_todos/diaries/events/ledger_entries/subscriptions` | 共享主表 + 类型侧表（备忘无侧表） |
 | `yice_subscription_terms` | 订阅条款版本（历史不可改写） |
 | `yice_recurrence_rules/exceptions` / `yice_todo_completions` | 重复规则、单次例外、按次完成 |
-| `yice_change_log` / `yice_idempotency` / `yice_schema_migrations` | 同步日志、幂等、顺序迁移版本表（v1 初始结构；v2 为 `yice_idempotency.status` 补列） |
+| `yice_change_log` / `yice_idempotency` / `yice_schema_migrations` | 同步日志、幂等、顺序迁移版本表（v1 初始结构；v2 补 `yice_idempotency.status`；v3 补投影/列表/附件/提醒查询索引） |
 | `yice_occurrences` | 可重建日历读模型（不存正文/提醒状态） |
 | `yice_reminders` / `yice_reminder_jobs` / `yice_reminder_deliveries` | 提醒定义 / 任务 / 逐通道投递 |
 | `yice_audit_log` | 审计（180 天保留清理） |

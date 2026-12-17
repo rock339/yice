@@ -176,7 +176,7 @@ public struct YiceAPIClient: Sendable {
             path: "/sync/pull",
             query: [
                 URLQueryItem(name: "cursor", value: String(cursor)),
-                URLQueryItem(name: "limit", value: String(max(1, limit))),
+                URLQueryItem(name: "limit", value: String(min(500, max(1, limit)))),
             ]
         )
     }

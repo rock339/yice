@@ -85,6 +85,8 @@ final class StoreTests: XCTestCase {
     func testDeleteWritesTombstoneAndUndoRestores() async throws {
         let store = LocalStore(fileURL: tempURL())
         let entry = try await store.create(sampleTodo())
+        // 标记为已同步（rev>0）后删除才需要向服务端排队 delete 并写墓碑。
+        try await store.applyServerRev(entryID: entry.id, rev: 1)
         try await store.delete(id: entry.id)
         let entries = await store.allEntries()
         XCTAssertTrue(entries.isEmpty)
@@ -92,13 +94,93 @@ final class StoreTests: XCTestCase {
         XCTAssertEqual(tombstones.map { $0.sourceID }, ["t1"])
         let outbox = await store.outbox()
         XCTAssertEqual(outbox.first?.operation, .delete)
-        XCTAssertEqual(outbox.first?.baseRev, 0)
+        XCTAssertEqual(outbox.first?.baseRev, 1)
 
         _ = try await store.undoLast()
         let restored = await store.allEntries()
         XCTAssertEqual(restored.count, 1)
         let restoredOutbox = await store.outbox()
         XCTAssertEqual(restoredOutbox.first?.operation, .upsert)
+    }
+
+    func testDeleteUnsyncedLocalEntryCancelsPendingCreate() async throws {
+        let store = LocalStore(fileURL: tempURL())
+        let entry = try await store.create(sampleTodo())
+        try await store.delete(id: entry.id)
+        let entries = await store.allEntries()
+        XCTAssertTrue(entries.isEmpty)
+        let outbox = await store.outbox()
+        XCTAssertTrue(outbox.isEmpty, "未同步过的本地新建删除不应产生 not_found delete")
+        let tombstones = await store.tombstones()
+        XCTAssertTrue(tombstones.isEmpty)
+    }
+
+    func testResolveConflictClearsPendingPushKey() async throws {
+        let store = LocalStore(fileURL: tempURL())
+        var seeded = sampleTodo()
+        seeded.rev = 2
+        _ = try await store.upsert(seeded, fromRemote: true)
+        var edit = seeded
+        edit.title = "本地修改"
+        _ = try await store.upsert(edit)
+        let pendingOutbox = await store.pendingOutbox()
+        let opID = try XCTUnwrap(pendingOutbox.first?.opID)
+        try await store.setPendingPushKey("stale-key")
+        try await store.markOutboxConflict(opID: opID, current: nil, message: "version_conflict")
+        try await store.setPendingPushKey("stale-key-2")
+        try await store.resolveConflict(opID: opID, adoptServer: false)
+        let key = await store.pendingPushKey()
+        XCTAssertNil(key, "解决冲突后必须清空旧批量幂等键")
+    }
+
+    func testBootstrapDoesNotResurrectPendingDelete() async throws {
+        let store = LocalStore(fileURL: tempURL())
+        var seeded = sampleTodo()
+        seeded.rev = 3
+        _ = try await store.upsert(seeded, fromRemote: true)
+        try await store.delete(id: seeded.id)
+        _ = try await store.applyBootstrap(
+            entries: [seeded],
+            records: [],
+            cursor: 5,
+            projectionEpoch: 1
+        )
+        let entries = await store.allEntries()
+        XCTAssertTrue(entries.isEmpty, "待推送 delete 的条目不能被 bootstrap 快照复活")
+    }
+
+    func testEditDuringPushKeepsPendingAndAdvancesBaseRev() async throws {
+        let store = LocalStore(fileURL: tempURL())
+        var seeded = sampleTodo()
+        seeded.rev = 1
+        _ = try await store.upsert(seeded, fromRemote: true)
+        var firstEdit = seeded
+        firstEdit.title = "第一次编辑"
+        _ = try await store.upsert(firstEdit)
+        let firstPending = await store.pendingOutbox()
+        let firstOp = try XCTUnwrap(firstPending.first?.opID)
+        var secondEdit = firstEdit
+        secondEdit.title = "推送期间再次编辑"
+        _ = try await store.upsert(secondEdit)
+        try await store.applyServerRev(entryID: seeded.id, rev: 2)
+        try await store.acknowledgeApplied(opIDs: [firstOp])
+        let entry = await store.entry(id: seeded.id)
+        XCTAssertEqual(entry?.syncState, .pending)
+        XCTAssertEqual(entry?.rev, 2)
+        let pending = await store.pendingOutbox()
+        XCTAssertEqual(pending.count, 1)
+        XCTAssertEqual(pending.first?.baseRev, 2, "后续编辑的 baseRev 必须推进到服务端最新 rev")
+    }
+
+    func testNoopBatchPreservesUndoSlot() async throws {
+        let store = LocalStore(fileURL: tempURL())
+        _ = try await store.create(sampleTodo())
+        let canUndoBefore = await store.canUndo
+        XCTAssertTrue(canUndoBefore)
+        let affected = try await store.applyBatch(ids: ["missing"], operation: .complete)
+        XCTAssertEqual(affected, 0)
+        let canUndoAfter = await store.canUndo
+        XCTAssertTrue(canUndoAfter, "无命中批量操作不应清掉上一次撤销")
     }
 
     func testBatchOperationsAndSingleUndo() async throws {

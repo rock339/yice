@@ -373,16 +373,7 @@ public actor LocalStore {
         }
         let previous = state
         pushUndo(label: undoLabel ?? "删除\(existing.kind.displayName)")
-        state.entries.removeAll { $0.id == id }
-        recordTombstone(for: existing, at: Date())
-        enqueue(
-            .delete,
-            entityKind: "item",
-            entityID: existing.id,
-            entry: existing,
-            baseRev: existing.rev,
-            data: nil
-        )
+        removeEntryForDeletion(existing, at: Date())
         do {
             try persist()
         } catch {
@@ -398,6 +389,7 @@ public actor LocalStore {
         let targets = state.entries.filter { idSet.contains($0.id) && $0.deletedAt == nil }
         guard !targets.isEmpty else { return 0 }
         let previous = state
+        let previousUndo = undoSlot
         pushUndo(label: batchLabel(operation, count: targets.count))
         let now = Date()
         var affected = 0
@@ -430,9 +422,7 @@ public actor LocalStore {
                 enqueue(.upsert, entityKind: "item", entityID: updated.id, entry: updated, baseRev: entry.rev, data: nil)
                 affected += 1
             case .delete:
-                state.entries.removeAll { $0.id == entry.id }
-                recordTombstone(for: entry, at: now)
-                enqueue(.delete, entityKind: "item", entityID: entry.id, entry: entry, baseRev: entry.rev, data: nil)
+                removeEntryForDeletion(entry, at: now)
                 affected += 1
             case .addTag(let tag):
                 guard !entry.tags.contains(tag) else { continue }
@@ -471,7 +461,8 @@ public actor LocalStore {
                 throw error
             }
         } else {
-            undoSlot = nil
+            // No-op batch must not erase the previous undoable action.
+            undoSlot = previousUndo
         }
         return affected
     }
@@ -606,6 +597,7 @@ public actor LocalStore {
         loadIfNeeded()
         let previous = state
         let pendingIDs = Set(state.outbox.map { $0.entryID })
+        let pendingDeleteIDs = Set(state.outbox.filter { $0.entityKind == "item" && $0.operation == .delete }.map { $0.entryID })
         let localDrafts = state.entries.filter { pendingIDs.contains($0.id) }
         let draftByID = Dictionary(uniqueKeysWithValues: localDrafts.map { ($0.id, $0) })
         // 服务端快照是新的基线；本地待推送/冲突草稿保留并覆盖同名条目。
@@ -615,6 +607,8 @@ public actor LocalStore {
         state.conflicts = []
         var upserted = 0
         for remote in remoteEntries {
+            // 本地已删除但尚未推送成功的条目不能被快照复活。
+            if pendingDeleteIDs.contains(remote.id) { continue }
             var stored = remote
             stored.syncState = .synced
             if let draft = draftByID[stored.id] {
@@ -650,7 +644,14 @@ public actor LocalStore {
         let appliedEntryIDs = Set(applied.compactMap { $0.entryID.isEmpty ? nil : $0.entryID })
         state.outbox.removeAll { opIDs.contains($0.opID) }
         for index in state.entries.indices where appliedEntryIDs.contains(state.entries[index].id) {
-            if state.entries[index].syncState != .conflict {
+            if let remaining = state.outbox.first(where: { $0.entityKind == "item" && $0.entryID == state.entries[index].id }) {
+                // 推送期间用户继续编辑生成了新的 pending mutation：保持 pending，等待下一批。
+                switch remaining.status {
+                case .pending: state.entries[index].syncState = .pending
+                case .conflict: state.entries[index].syncState = .conflict
+                case .rejected: state.entries[index].syncState = .failed
+                }
+            } else if state.entries[index].syncState != .conflict {
                 state.entries[index].syncState = .synced
             }
         }
@@ -671,7 +672,16 @@ public actor LocalStore {
         let previous = state
         if let index = state.entries.firstIndex(where: { $0.id == entryID }) {
             state.entries[index].rev = rev
-            state.entries[index].syncState = .synced
+            if let pendingIndex = state.outbox.firstIndex(where: {
+                $0.entityKind == "item" && $0.entryID == entryID && $0.status == .pending
+            }) {
+                // 推送期间产生的后续编辑：其 baseRev 需推进到服务端最新 rev，
+                // 不能用旧 base_rev 触发必然冲突。
+                state.outbox[pendingIndex].baseRev = rev
+                state.entries[index].syncState = .pending
+            } else {
+                state.entries[index].syncState = .synced
+            }
         }
         do {
             try persist()
@@ -792,6 +802,8 @@ public actor LocalStore {
         guard let conflictIndex = state.conflicts.firstIndex(where: { $0.opID == opID }) else { return }
         let previous = state
         let conflict = state.conflicts.remove(at: conflictIndex)
+        // 解决冲突后待推送集合/请求体已变化，旧幂等键不得复用。
+        state.pendingPushIdempotencyKey = nil
         if adoptServer {
             // 明确选择服务端版本：放弃本地草稿与 outbox 保护，允许后续远端更新覆盖。
             state.outbox.removeAll { $0.opID == opID }
@@ -869,6 +881,20 @@ public actor LocalStore {
             state.entries[index] = entry
         } else {
             state.entries.append(entry)
+        }
+    }
+
+    /// 删除条目：已同步条目生成墓碑并排队 delete；本地新建但从未同步成功的
+    /// 条目直接撤销其 pending upsert，避免服务端以 not_found 永久拒绝。
+    private func removeEntryForDeletion(_ entry: Entry, at date: Date) {
+        let isLocalOnly = entry.rev == 0 && state.syncRecords["item:\(entry.sourceID)"] == nil
+        state.entries.removeAll { $0.id == entry.id }
+        if isLocalOnly {
+            state.outbox.removeAll { $0.entityKind == "item" && $0.entryID == entry.id }
+            state.pendingPushIdempotencyKey = nil
+        } else {
+            recordTombstone(for: entry, at: date)
+            enqueue(.delete, entityKind: "item", entityID: entry.id, entry: entry, baseRev: entry.rev, data: nil)
         }
     }
 

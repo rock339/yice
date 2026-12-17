@@ -386,6 +386,7 @@ func (s *Store) MaterializeReminderJobs(ctx context.Context, nowMs int64) (int, 
 		ToMs:     now.AddDate(0, 0, 30).UnixMilli(),
 	}
 	err := s.Tx(ctx, func(tx *sql.Tx) error {
+		created = 0
 		rows, err := tx.QueryContext(ctx, `SELECT r.id FROM yice_reminders r JOIN yice_items i ON i.id=r.item_id
 			WHERE r.enabled=1 AND r.deleted_at IS NULL AND i.deleted_at IS NULL`)
 		if err != nil {
@@ -476,6 +477,7 @@ func (s *Store) MaterializeReminderJobs(ctx context.Context, nowMs int64) (int, 
 func (s *Store) MarkMissedJobs(ctx context.Context, nowMs int64) (int64, error) {
 	var marked int64
 	err := s.Tx(ctx, func(tx *sql.Tx) error {
+		marked = 0
 		rows, err := tx.QueryContext(ctx, `SELECT j.id,j.occurrence_key,j.scheduled_at,j.timezone,COALESCE(o.time_shape,'instant')
 			FROM yice_reminder_jobs j LEFT JOIN yice_occurrences o ON o.occurrence_key=j.occurrence_key
 			WHERE j.status='pending' AND j.next_attempt_at <= ?`, nowMs)
@@ -544,6 +546,7 @@ func (s *Store) ClaimReminderJobs(ctx context.Context, nowMs int64, lease time.D
 	leaseMs := nowMs + lease.Milliseconds()
 	var out []*ClaimedReminderJob
 	err := s.Tx(ctx, func(tx *sql.Tx) error {
+		out = nil
 		// Recover sending leases that expired.
 		rows, err := tx.QueryContext(ctx, `SELECT id,attempts FROM yice_reminder_jobs WHERE status='sending' AND next_attempt_at <= ?`, nowMs)
 		if err != nil {
@@ -565,11 +568,11 @@ func (s *Store) ClaimReminderJobs(ctx context.Context, nowMs int64, lease time.D
 		rows.Close()
 		for _, r := range recs {
 			if r.attempts >= MaxJobAttempts {
-				if _, err := tx.ExecContext(ctx, `UPDATE yice_reminder_jobs SET status='failed', last_error_code='lease_expired', updated_at=? WHERE id=?`, nowS, r.id); err != nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE yice_reminder_jobs SET status='failed', last_error_code='lease_expired', updated_at=? WHERE id=? AND status='sending'`, nowS, r.id); err != nil {
 					return err
 				}
 			} else {
-				if _, err := tx.ExecContext(ctx, `UPDATE yice_reminder_jobs SET status='pending', next_attempt_at=?, updated_at=? WHERE id=?`, nowMs, nowS, r.id); err != nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE yice_reminder_jobs SET status='pending', next_attempt_at=?, updated_at=? WHERE id=? AND status='sending'`, nowMs, nowS, r.id); err != nil {
 					return err
 				}
 			}
@@ -592,9 +595,14 @@ func (s *Store) ClaimReminderJobs(ctx context.Context, nowMs int64, lease time.D
 		}
 		qrows.Close()
 		for _, id := range ids {
-			if _, err := tx.ExecContext(ctx, `UPDATE yice_reminder_jobs SET status='sending', attempts=attempts+1, next_attempt_at=?, updated_at=? WHERE id=? AND status='pending'`,
-				leaseMs, nowS, id); err != nil {
+			res, err := tx.ExecContext(ctx, `UPDATE yice_reminder_jobs SET status='sending', attempts=attempts+1, next_attempt_at=?, updated_at=? WHERE id=? AND status='pending'`,
+				leaseMs, nowS, id)
+			if err != nil {
 				return err
+			}
+			if n, err := res.RowsAffected(); err != nil || n == 0 {
+				// Another claimer won this job; never return a duplicate lease.
+				continue
 			}
 			job, err := scanJob(tx.QueryRowContext(ctx, `SELECT `+jobCols+` FROM yice_reminder_jobs WHERE id=?`, id))
 			if err != nil {
@@ -705,8 +713,11 @@ func (s *Store) FinishJobAttempt(ctx context.Context, jobID string, anySent bool
 }
 
 func (s *Store) ListReminderJobs(ctx context.Context, ownerID, itemID string, limit int) ([]*ReminderJob, error) {
-	if limit <= 0 || limit > 500 {
+	if limit <= 0 {
 		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
 	}
 	q := `SELECT ` + jobCols + ` FROM yice_reminder_jobs WHERE owner_id=?`
 	args := []any{ownerID}

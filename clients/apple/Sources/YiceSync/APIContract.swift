@@ -116,6 +116,12 @@ public struct YiceServiceConfig: Codable, Hashable, Sendable {
 public enum YiceErrorCode: String, Codable, Hashable, Sendable, CaseIterable {
     case invalidRequest = "invalid_request"
     case invalidJSON = "invalid_json"
+    case validationFailed = "validation_failed"
+    case payloadTooLarge = "payload_too_large"
+    case databaseBusy = "database_busy"
+    case databaseUnavailable = "database_unavailable"
+    case backupFailed = "backup_failed"
+    case attachmentReadFailed = "attachment_read_failed"
     case unsupportedRecurrence = "unsupported_recurrence"
     case invalidSetupToken = "invalid_setup_token"
     case invalidToken = "invalid_token"
@@ -359,9 +365,11 @@ struct YiceErrorEnvelope: Decodable {
         var current: JSONValue?
         var resyncRequired: Bool?
         var bootstrap: String?
+        var field: String?
+        var retryable: Bool?
 
         private enum CodingKeys: String, CodingKey {
-            case current, bootstrap
+            case current, bootstrap, field, retryable
             case resyncRequired = "resync_required"
         }
     }
@@ -393,6 +401,7 @@ struct YiceErrorEnvelope: Decodable {
     var resolvedMessage: String? { error?.message }
     var resolvedCurrent: JSONValue? { error?.details?.current }
     var resolvedResyncRequired: Bool? { error?.details?.resyncRequired }
+    var resolvedField: String? { error?.details?.field }
 }
 
 /// 薄 HTTP 客户端：负责 `/api/v1` 基址、Bearer 鉴权、幂等键、错误码映射。
@@ -463,6 +472,8 @@ struct APIClient: Sendable {
         let message = envelope?.resolvedMessage ?? "HTTP \(status)"
         let current = envelope?.resolvedCurrent
         let resyncRequired = envelope?.resolvedResyncRequired ?? true
+        let field = envelope?.resolvedField
+        let fieldMessage = field.map { message.isEmpty ? $0 : "\(message)（字段：\($0)）" } ?? message
 
         if let code {
             switch code {
@@ -508,7 +519,7 @@ struct APIClient: Sendable {
             return .http(status: status, code: code, message: message)
         default:
             if let code, YiceErrorCode(rawValue: code) != nil {
-                return .business(code: code, message: message)
+                return .business(code: code, message: fieldMessage)
             }
             return .http(status: status, code: code, message: message)
         }

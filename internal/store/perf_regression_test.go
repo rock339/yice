@@ -504,6 +504,27 @@ func TestBulkHydrationMatchesSingleLoad(t *testing.T) {
 		}
 	}
 
+	// SyncPull: batch-hydrated item Data must match single-entity load.
+	pull, _, _, _, err := st.SyncPull(ctx, u.ID, 0, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pull) == 0 {
+		t.Fatal("empty sync pull")
+	}
+	for _, ch := range pull {
+		single, rev, _, err := loadEntityForSync(ctx, st.DB, u.ID, ch.Kind, ch.ID)
+		if err != nil {
+			t.Fatalf("pull loadEntityForSync %s/%s: %v", ch.Kind, ch.ID, err)
+		}
+		if ch.Rev != rev {
+			t.Fatalf("pull rev mismatch %s/%s: %d vs %d", ch.Kind, ch.ID, ch.Rev, rev)
+		}
+		if mustJSONString(t, ch.Data) != mustJSONString(t, single) {
+			t.Fatalf("pull Data mismatch kind=%s id=%s", ch.Kind, ch.ID)
+		}
+	}
+
 	// Bootstrap: every entity must match single-entity load.
 	boot, err := st.SyncBootstrap(ctx, u.ID)
 	if err != nil {

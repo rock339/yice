@@ -178,6 +178,8 @@ public struct TodoPayload: Codable, Hashable, Sendable {
     public var recurrence: TodoRecurrence?
     public var notes: String
     public var completedAt: Date?
+    /// 服务端 todo status 可为 canceled；可选字段保证旧本地 JSON 兼容解码。
+    public var isCanceled: Bool?
 
     public init(
         listID: String? = nil,
@@ -187,7 +189,8 @@ public struct TodoPayload: Codable, Hashable, Sendable {
         reminderAt: Date? = nil,
         recurrence: TodoRecurrence? = nil,
         notes: String = "",
-        completedAt: Date? = nil
+        completedAt: Date? = nil,
+        isCanceled: Bool? = nil
     ) {
         self.listID = listID
         self.listName = listName
@@ -197,6 +200,7 @@ public struct TodoPayload: Codable, Hashable, Sendable {
         self.recurrence = recurrence
         self.notes = notes
         self.completedAt = completedAt
+        self.isCanceled = isCanceled
     }
 }
 

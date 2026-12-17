@@ -27,6 +27,22 @@ func (s *Store) AttachmentsDir() string {
 	return filepath.Join(s.Dir, "attachments")
 }
 
+// maxConcurrentImageDecodes bounds peak memory used by full image decodes
+// (each accepted image is capped at MaxAttachmentPixels ≈ 100 MiB RGBA).
+const maxConcurrentImageDecodes = 2
+
+var attachmentDecodeSem = make(chan struct{}, maxConcurrentImageDecodes)
+
+func detectImageMimeBounded(ctx context.Context, data []byte) (string, int, int, error) {
+	select {
+	case attachmentDecodeSem <- struct{}{}:
+		defer func() { <-attachmentDecodeSem }()
+	case <-ctx.Done():
+		return "", 0, 0, ctx.Err()
+	}
+	return DetectImageMime(data)
+}
+
 // DetectImageMime fully decodes the image and returns the detected MIME type and
 // dimensions. Only PNG, JPEG and WebP are accepted; SVG, HTML and malformed
 // content are rejected regardless of the client-declared Content-Type.
@@ -73,7 +89,7 @@ func (s *Store) CreateAttachment(ctx context.Context, ownerID, itemID, fileName 
 	if len(data) == 0 || len(data) > MaxAttachmentBytes {
 		return nil, invalidField("file", "attachment must be 1 byte..10 MiB")
 	}
-	mimeType, width, height, err := DetectImageMime(data)
+	mimeType, width, height, err := detectImageMimeBounded(ctx, data)
 	if err != nil {
 		return nil, err
 	}

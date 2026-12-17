@@ -67,12 +67,20 @@ func Create(ctx context.Context, st *store.Store, dir string, retention int) (*B
 	if err := st.BackupSQLiteTo(ctx, tmpPath); err != nil {
 		return nil, fmt.Errorf("vacuum into: %w", err)
 	}
-	dbBytes, err := os.ReadFile(tmpPath)
+	dbFile, err := os.Open(tmpPath)
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256(dbBytes)
-	checksum := hex.EncodeToString(sum[:])
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, dbFile); err != nil {
+		dbFile.Close()
+		return nil, err
+	}
+	checksum := hex.EncodeToString(hasher.Sum(nil))
+	if _, err := dbFile.Seek(0, io.SeekStart); err != nil {
+		dbFile.Close()
+		return nil, err
+	}
 	now := time.Now().UTC()
 	manifest := Manifest{
 		Format: "yice.backup.v1", SchemaVersion: store.SchemaVersion, ProgramVersion: ProgramVersion,
@@ -106,12 +114,14 @@ func Create(ctx context.Context, st *store.Store, dir string, retention int) (*B
 		_, err = io.Copy(w, r)
 		return err
 	}
-	if err := writeFile("yice.db", strings.NewReader(string(dbBytes))); err != nil {
+	if err := writeFile("yice.db", dbFile); err != nil {
+		dbFile.Close()
 		zw.Close()
 		tmpZip.Close()
 		os.Remove(tmpZipPath)
 		return nil, err
 	}
+	dbFile.Close()
 	mb, _ := json.MarshalIndent(manifest, "", "  ")
 	if err := writeFile("manifest.json", strings.NewReader(string(mb))); err != nil {
 		zw.Close()
@@ -142,8 +152,16 @@ func Create(ctx context.Context, st *store.Store, dir string, retention int) (*B
 		os.Remove(tmpZipPath)
 		return nil, err
 	}
-	name := "yice-backup-" + now.Format("20060102-150405") + ".yicebak"
+	baseName := "yice-backup-" + now.Format("20060102-150405")
+	name := baseName + ".yicebak"
 	finalPath := filepath.Join(dir, name)
+	for i := 1; ; i++ {
+		if _, err := os.Stat(finalPath); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		name = fmt.Sprintf("%s-%02d.yicebak", baseName, i)
+		finalPath = filepath.Join(dir, name)
+	}
 	if err := os.Rename(tmpZipPath, finalPath); err != nil {
 		os.Remove(tmpZipPath)
 		return nil, err
@@ -228,6 +246,9 @@ func RestoreWithOptions(bundlePath, dbPath string, opts RestoreOptions) (*Manife
 			defer lock.Close()
 		}
 	}
+	if err := store.RecoverInterruptedRestore(dbPath); err != nil {
+		return nil, err
+	}
 	zr, err := zip.OpenReader(bundlePath)
 	if err != nil {
 		return nil, err
@@ -256,32 +277,80 @@ func RestoreWithOptions(bundlePath, dbPath string, opts RestoreOptions) (*Manife
 	if !foundManifest || dbFile == nil {
 		return nil, fmt.Errorf("bundle missing manifest.json or yice.db")
 	}
+	const maxRestoreDBBytes = 2 << 30 // 2 GiB safety cap for restore snapshots
 	rc, err := dbFile.Open()
 	if err != nil {
 		return nil, err
 	}
-	data, err := io.ReadAll(rc)
-	rc.Close()
+	defer rc.Close()
+	tmp := store.RestoreTmpPath(dbPath)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256(data)
-	if hex.EncodeToString(sum[:]) != manifest.Checksum {
+	hasher := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(f, hasher), io.LimitReader(rc, maxRestoreDBBytes+1))
+	if syncErr := f.Sync(); copyErr == nil {
+		copyErr = syncErr
+	}
+	if closeErr := f.Close(); copyErr == nil {
+		copyErr = closeErr
+	}
+	if copyErr != nil {
+		os.Remove(tmp)
+		return nil, copyErr
+	}
+	if n > maxRestoreDBBytes {
+		os.Remove(tmp)
+		return nil, fmt.Errorf("backup snapshot exceeds %d bytes", int64(maxRestoreDBBytes))
+	}
+	if hex.EncodeToString(hasher.Sum(nil)) != manifest.Checksum {
+		os.Remove(tmp)
 		return nil, fmt.Errorf("checksum mismatch")
 	}
-	// Verify it is a SQLite database.
-	if len(data) < 16 || string(data[:15]) != "SQLite format 3" {
-		return nil, fmt.Errorf("snapshot is not a SQLite database")
-	}
-	tmp := dbPath + ".restore.tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return nil, err
-	}
-	_ = os.Remove(dbPath + "-wal")
-	_ = os.Remove(dbPath + "-shm")
-	if err := os.Rename(tmp, dbPath); err != nil {
+	// Verify it is a SQLite database by reading only the header.
+	hdr := make([]byte, 16)
+	hf, err := os.Open(tmp)
+	if err != nil {
 		os.Remove(tmp)
 		return nil, err
+	}
+	_, err = io.ReadFull(hf, hdr)
+	hf.Close()
+	if err != nil || len(hdr) < 16 || string(hdr[:15]) != "SQLite format 3" {
+		os.Remove(tmp)
+		return nil, fmt.Errorf("snapshot is not a SQLite database")
+	}
+	// Crash-safe swap: move old db + WAL/SHM aside, then atomically install tmp.
+	// A crash at any point is repaired by store.RecoverInterruptedRestore.
+	oldPath := store.RestoreOldPath(dbPath)
+	movedOld := false
+	if _, err := os.Stat(dbPath); err == nil {
+		if err := os.Rename(dbPath, oldPath); err != nil {
+			os.Remove(tmp)
+			return nil, err
+		}
+		movedOld = true
+		for _, suffix := range []string{"-wal", "-shm"} {
+			if _, err := os.Stat(dbPath + suffix); err == nil {
+				_ = os.Rename(dbPath+suffix, oldPath+suffix)
+			}
+		}
+	}
+	if err := os.Rename(tmp, dbPath); err != nil {
+		if movedOld {
+			_ = os.Rename(oldPath, dbPath)
+			for _, suffix := range []string{"-wal", "-shm"} {
+				if _, e := os.Stat(oldPath + suffix); e == nil {
+					_ = os.Rename(oldPath+suffix, dbPath+suffix)
+				}
+			}
+		}
+		os.Remove(tmp)
+		return nil, err
+	}
+	for _, p := range []string{oldPath, oldPath + "-wal", oldPath + "-shm"} {
+		_ = os.Remove(p)
 	}
 	// Restore attachments if present.
 	attBase := filepath.Join(filepath.Dir(dbPath), "attachments")
@@ -307,11 +376,15 @@ func RestoreWithOptions(bundlePath, dbPath string, opts RestoreOptions) (*Manife
 			rc.Close()
 			return nil, err
 		}
-		_, err = io.Copy(out, rc)
+		n, err = io.Copy(out, io.LimitReader(rc, store.MaxAttachmentBytes+1))
 		out.Close()
 		rc.Close()
 		if err != nil {
 			return nil, err
+		}
+		if n > store.MaxAttachmentBytes {
+			_ = os.Remove(dst)
+			return nil, fmt.Errorf("attachment %s exceeds %d bytes", rel, store.MaxAttachmentBytes)
 		}
 	}
 	return &manifest, nil

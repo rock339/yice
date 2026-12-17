@@ -110,17 +110,31 @@ func WriteJSON(ctx context.Context, s *store.Store, ownerID string, includeDelet
 		"recurrence_exceptions": len(exceptions), "todo_completions": len(completions),
 		"attachments": len(attachments),
 	}
-	doc := ExportDoc{
-		Manifest: Manifest{
-			Format: JSONFormatVersion, Version: ProgramVersion, ExportedAt: store.Now(),
-			IncludeDeleted: includeDeleted, Counts: counts,
-			Checksums: map[string]string{"data_sha256": store.SHA256Hex(dataJSON)},
-		},
-		Data: data,
+	manifest := Manifest{
+		Format: JSONFormatVersion, Version: ProgramVersion, ExportedAt: store.Now(),
+		IncludeDeleted: includeDeleted, Counts: counts,
+		Checksums: map[string]string{"data_sha256": store.SHA256Hex(dataJSON)},
 	}
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	return enc.Encode(&doc)
+	manifestJSON, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	// Emit the already-marshaled data directly instead of re-encoding the whole
+	// document (avoids a second full serialization buffer for large exports).
+	if _, err := io.WriteString(w, `{"manifest":`); err != nil {
+		return err
+	}
+	if _, err := w.Write(manifestJSON); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w, `,"data":`); err != nil {
+		return err
+	}
+	if _, err := w.Write(dataJSON); err != nil {
+		return err
+	}
+	_, err = io.WriteString(w, "}\n")
+	return err
 }
 
 func formatAmount(minor int64) string {

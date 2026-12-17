@@ -38,9 +38,59 @@ type Store struct {
 	FTS5 bool
 }
 
+// defaultMaxOpenConns allows readers to proceed while a write transaction is
+// active (WAL mode); :memory: shared-cache databases stay single-connection.
+const defaultMaxOpenConns = 4
+
 // Open opens (and migrates) the SQLite database at path.
 func Open(path string) (*Store, error) {
-	return openWithConns(path, 1)
+	if path == ":memory:" {
+		return openWithConns(path, 1)
+	}
+	return openWithConns(path, defaultMaxOpenConns)
+}
+
+const (
+	// RestoreTmpSuffix / RestoreOldSuffix are shared between backup.Restore
+	// and Store.Open's crash recovery.
+	RestoreTmpSuffix = ".restore.tmp"
+	RestoreOldSuffix = ".restore.old"
+)
+
+func RestoreTmpPath(dbPath string) string { return dbPath + RestoreTmpSuffix }
+func RestoreOldPath(dbPath string) string { return dbPath + RestoreOldSuffix }
+
+// RecoverInterruptedRestore rolls back or cleans up artifacts left by a crash
+// during backup restore: db.old + db.old-wal/shm are restored when db is
+// missing; otherwise stale old/tmp files are removed once db exists.
+func RecoverInterruptedRestore(dbPath string) error {
+	if dbPath == "" || dbPath == ":memory:" {
+		return nil
+	}
+	old := RestoreOldPath(dbPath)
+	tmp := RestoreTmpPath(dbPath)
+	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
+		if _, err2 := os.Stat(old); err2 == nil {
+			if err := os.Rename(old, dbPath); err != nil {
+				return fmt.Errorf("restore old database: %w", err)
+			}
+			for _, suffix := range []string{"-wal", "-shm"} {
+				if _, err := os.Stat(old + suffix); err == nil {
+					_ = os.Rename(old+suffix, dbPath+suffix)
+				} else {
+					_ = os.Remove(old + suffix)
+				}
+			}
+		}
+	} else if err != nil {
+		return err
+	}
+	if _, err := os.Stat(dbPath); err == nil {
+		for _, p := range []string{old, old + "-wal", old + "-shm", tmp} {
+			_ = os.Remove(p)
+		}
+	}
+	return nil
 }
 
 func openWithConns(path string, maxConns int) (*Store, error) {
@@ -52,6 +102,9 @@ func openWithConns(path string, maxConns int) (*Store, error) {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return nil, fmt.Errorf("create data dir: %w", err)
 			}
+		}
+		if err := RecoverInterruptedRestore(path); err != nil {
+			return nil, fmt.Errorf("recover interrupted restore: %w", err)
 		}
 	}
 	dsn := path
@@ -94,7 +147,7 @@ func (s *Store) Close() error { return s.DB.Close() }
 // SchemaVersion is the latest sequential migration version understood by this
 // binary. Databases with a newer version are rejected instead of silently
 // running against an unknown schema.
-const SchemaVersion = 2
+const SchemaVersion = 3
 
 type migration struct {
 	version int
@@ -117,6 +170,19 @@ var migrations = []migration{
 		}
 		_, err = tx.ExecContext(ctx, `ALTER TABLE yice_idempotency ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'`)
 		return err
+	}},
+	{version: 3, name: "projection_query_indexes", up: func(ctx context.Context, tx *sql.Tx) error {
+		for _, stmt := range []string{
+			`CREATE INDEX IF NOT EXISTS idx_occ_owner_item ON yice_occurrences(owner_id, item_id)`,
+			`CREATE INDEX IF NOT EXISTS idx_items_owner_type_updated ON yice_items(owner_id, type, deleted_at, updated_at)`,
+			`CREATE INDEX IF NOT EXISTS idx_attachments_owner ON yice_attachments(owner_id, deleted_at, created_at)`,
+			`CREATE INDEX IF NOT EXISTS idx_reminders_owner_enabled ON yice_reminders(owner_id, enabled, deleted_at)`,
+		} {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+		return nil
 	}},
 }
 
@@ -479,6 +545,29 @@ func (s *Store) txOnce(ctx context.Context, fn func(tx *sql.Tx) error) (err erro
 	return nil
 }
 
+// execRetry runs a single autocommit write with the same bounded busy retry
+// used by Tx, so pooled connections never surface transient SQLITE_BUSY.
+func (s *Store) execRetry(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	const maxAttempts = 6
+	var err error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		res, e := s.DB.ExecContext(ctx, query, args...)
+		if e == nil {
+			return res, nil
+		}
+		err = e
+		if !isSQLiteBusy(e) || ctx.Err() != nil || attempt == maxAttempts {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(time.Duration(attempt*20) * time.Millisecond):
+		}
+	}
+	return nil, err
+}
+
 func normalizeTimestamp(s string) (string, error) {
 	t, err := time.Parse(time.RFC3339, s)
 	if err != nil {
@@ -652,13 +741,15 @@ func (s *Store) ExportAllItems(ctx context.Context, ownerID string, includeDelet
 	if err != nil {
 		return nil, err
 	}
+	bulk, err := loadItemsForSyncBulk(ctx, s.DB, items)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]any, 0, len(items))
 	for _, r := range items {
-		data, _, _, err := loadEntityForSync(ctx, s.DB, ownerID, KindItem, r.ID)
-		if err != nil {
-			return nil, err
+		if data, ok := bulk[r.ID]; ok {
+			out = append(out, data)
 		}
-		out = append(out, data)
 	}
 	return out, nil
 }

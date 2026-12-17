@@ -68,8 +68,8 @@ func TestMigrationUpgradesLegacyDatabase(t *testing.T) {
 		applied = append(applied, v)
 	}
 	rows.Close()
-	if len(applied) != 2 || applied[0] != 1 || applied[1] != SchemaVersion {
-		t.Fatalf("applied versions=%v, want [1 %d]", applied, SchemaVersion)
+	if len(applied) != len(migrations) || applied[len(applied)-1] != SchemaVersion {
+		t.Fatalf("applied versions=%v, want sequential up to %d", applied, SchemaVersion)
 	}
 	if err := st.Close(); err != nil {
 		t.Fatal(err)

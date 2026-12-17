@@ -206,6 +206,9 @@ type BootstrapRow struct {
 func (s *Store) SyncBootstrap(ctx context.Context, ownerID string) (*BootstrapResult, error) {
 	res := &BootstrapResult{Entities: []BootstrapRow{}}
 	err := s.Tx(ctx, func(tx *sql.Tx) error {
+		res.Entities = res.Entities[:0]
+		res.Cursor = 0
+		res.ProjectionEpoch = 0
 		// Items (non-deleted), with side tables/tags/rules loaded in bulk.
 		rows, err := tx.QueryContext(ctx, `SELECT `+itemCols+` FROM yice_items WHERE owner_id=? AND deleted_at IS NULL ORDER BY created_at ASC`, ownerID)
 		if err != nil {
@@ -438,9 +441,44 @@ func (s *Store) SyncPull(ctx context.Context, ownerID string, cursor int64, limi
 		raw = raw[:limit]
 	}
 	next := cursor
+	// Batch-hydrate item entities in this page (chunked IN queries); other
+	// entity kinds fall back to single loads (typically a small minority).
+	seenItems := map[string]bool{}
+	var itemIDs []string
+	for _, c := range raw {
+		if c.Kind == KindItem && !seenItems[c.ID] {
+			seenItems[c.ID] = true
+			itemIDs = append(itemIDs, c.ID)
+		}
+	}
+	itemRows := map[string]*itemRow{}
+	itemData := map[string]any{}
+	if len(itemIDs) > 0 {
+		var err error
+		itemRows, err = loadItemRowsByIDs(ctx, s.DB, ownerID, itemIDs)
+		if err != nil {
+			return nil, cursor, false, 0, err
+		}
+		rows := make([]*itemRow, 0, len(itemRows))
+		for _, r := range itemRows {
+			rows = append(rows, r)
+		}
+		itemData, err = loadItemsForSyncBulk(ctx, s.DB, rows)
+		if err != nil {
+			return nil, cursor, false, 0, err
+		}
+	}
 	out := make([]SyncChange, 0, len(raw))
 	for _, c := range raw {
 		next = c.Seq
+		if c.Kind == KindItem {
+			if row := itemRows[c.ID]; row != nil {
+				c.Data = itemData[c.ID]
+				c.Rev = row.Rev
+			}
+			out = append(out, c)
+			continue
+		}
 		if c.Op != "delete" {
 			data, rev, _, err := loadEntityForSync(ctx, s.DB, ownerID, c.Kind, c.ID)
 			if err == nil {

@@ -406,6 +406,27 @@ func (h *itemHydration) hydrateSubscription(row *itemRow) *Subscription {
 	return sub
 }
 
+// loadItemRowsByIDs loads item rows (including tombstones) by ID in chunks.
+func loadItemRowsByIDs(ctx context.Context, q dbTX, ownerID string, ids []string) (map[string]*itemRow, error) {
+	out := map[string]*itemRow{}
+	err := forEachIDChunk(ids, func(ph string, args []any) error {
+		rows, err := q.QueryContext(ctx, `SELECT `+itemCols+` FROM yice_items WHERE owner_id=? AND id IN (`+ph+`)`,
+			append([]any{ownerID}, args...)...)
+		if err != nil {
+			return err
+		}
+		list, err := collectItemRows(rows)
+		if err != nil {
+			return err
+		}
+		for _, r := range list {
+			out[r.ID] = r
+		}
+		return nil
+	})
+	return out, err
+}
+
 // loadItemsForSyncBulk builds the same typed entities as loadEntityForSync
 // (KindItem) for a batch of item rows using shared side-table queries.
 func loadItemsForSyncBulk(ctx context.Context, q dbTX, rows []*itemRow) (map[string]any, error) {

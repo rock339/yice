@@ -784,8 +784,10 @@ func (s *Store) AuthenticateSession(ctx context.Context, rawToken string) (*Sess
 	}
 	newExpS := newExp.Format(time.RFC3339)
 	lastSeen, _ := time.Parse(time.RFC3339, sess.LastSeenAt)
-	if now.Sub(lastSeen) > time.Minute || newExpS != sess.ExpiresAt {
-		_, _ = s.DB.ExecContext(ctx, `UPDATE yice_sessions SET last_seen_at=?, expires_at=? WHERE id=?`, now.Format(time.RFC3339), newExpS, sess.ID)
+	// Throttle sliding-expiry/last_seen writes to at most once per minute so
+	// authenticated reads do not take the write lock on every request.
+	if lastSeen.IsZero() || now.Sub(lastSeen) >= time.Minute {
+		_, _ = s.execRetry(ctx, `UPDATE yice_sessions SET last_seen_at=?, expires_at=? WHERE id=?`, now.Format(time.RFC3339), newExpS, sess.ID)
 		sess.LastSeenAt = now.Format(time.RFC3339)
 		sess.ExpiresAt = newExpS
 	}
@@ -799,8 +801,11 @@ type SessionFilter struct {
 }
 
 func (s *Store) ListSessions(ctx context.Context, userID string, f SessionFilter) ([]*Session, error) {
-	if f.Limit <= 0 || f.Limit > 500 {
+	if f.Limit <= 0 {
 		f.Limit = 200
+	}
+	if f.Limit > 500 {
+		f.Limit = 500
 	}
 	q := `SELECT ` + sessionCols + ` FROM yice_sessions s JOIN yice_users u ON u.id=s.user_id WHERE 1=1`
 	args := []any{}
@@ -958,8 +963,16 @@ func (s *Store) AuthenticateAPIToken(ctx context.Context, raw string) (*APIToken
 	if u.Status != StatusActive {
 		return nil, nil, ErrAccountDisabled
 	}
-	_, _ = s.DB.ExecContext(ctx, `UPDATE yice_api_tokens SET last_seen_at=? WHERE id=?`, now, tok.ID)
-	tok.LastSeenAt = &now
+	touch := true
+	if tok.LastSeenAt != nil {
+		if last, err := time.Parse(time.RFC3339, *tok.LastSeenAt); err == nil && time.Since(last) < time.Minute {
+			touch = false
+		}
+	}
+	if touch {
+		_, _ = s.execRetry(ctx, `UPDATE yice_api_tokens SET last_seen_at=? WHERE id=?`, now, tok.ID)
+		tok.LastSeenAt = &now
+	}
 	return tok, u, nil
 }
 

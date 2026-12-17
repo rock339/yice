@@ -33,6 +33,17 @@ public struct DayKey: Hashable, Comparable, Codable, Sendable, CustomStringConve
               (1...12).contains(m), (1...31).contains(d) else {
             return nil
         }
+        // Reject impossible calendar dates such as 2026-02-31 (Calendar.date(from:)
+        // would otherwise silently normalize them).
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        var comps = DateComponents()
+        comps.year = y
+        comps.month = m
+        comps.day = d
+        guard let date = calendar.date(from: comps) else { return nil }
+        let check = calendar.dateComponents([.year, .month, .day], from: date)
+        guard check.year == y, check.month == m, check.day == d else { return nil }
         self.year = y
         self.month = m
         self.day = d
@@ -213,7 +224,8 @@ public enum DateText {
 public enum MoneyText {
     public static func format(minor: Int64, currencyCode: String = "CNY", signed: Bool = false) -> String {
         let sign = minor < 0 ? "-" : (signed && minor > 0 ? "+" : "")
-        let absolute = abs(minor)
+        // Use magnitude so Int64.min does not trap in abs().
+        let absolute = minor.magnitude
         let whole = absolute / 100
         let fraction = absolute % 100
         let symbol: String
@@ -228,7 +240,7 @@ public enum MoneyText {
         if fraction == 0 {
             return "\(sign)\(symbol)\(grouped)"
         }
-        return "\(sign)\(symbol)\(grouped)." + String(format: "%02d", fraction)
+        return "\(sign)\(symbol)\(grouped)." + String(format: "%02d", Int(fraction))
     }
 
     public static func parseMinor(from text: String) -> Int64? {
@@ -244,7 +256,7 @@ public enum MoneyText {
         return NSDecimalNumber(decimal: rounded).int64Value
     }
 
-    private static func groupedInteger(_ value: Int64) -> String {
+    private static func groupedInteger(_ value: UInt64) -> String {
         let digits = String(value)
         var result = ""
         for (index, character) in digits.enumerated() {

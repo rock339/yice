@@ -29,7 +29,7 @@ func (s *Store) AddAudit(ctx context.Context, e AuditLog) error {
 		r := []rune(e.Detail)
 		e.Detail = string(r[:200])
 	}
-	_, err := s.DB.ExecContext(ctx, `INSERT INTO yice_audit_log(actor_type,actor_id,action,target_type,target_id,result,reason_code,ip,user_agent,detail,created_at)
+	_, err := s.execRetry(ctx, `INSERT INTO yice_audit_log(actor_type,actor_id,action,target_type,target_id,result,reason_code,ip,user_agent,detail,created_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 		e.ActorType, e.ActorID, e.Action, e.TargetType, e.TargetID, e.Result, e.ReasonCode, e.IP, e.UserAgent, e.Detail, Now())
 	return err

@@ -82,36 +82,48 @@ func sendSMTPMail(ctx context.Context, cfg *store.SMTPConfig, fromAddr, fromName
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	tlsCfg := &tls.Config{ServerName: cfg.Host, MinVersion: tls.VersionTLS12}
 	var client *smtp.Client
+	var conn net.Conn
 	if cfg.TLSMode == "tls" {
-		conn, err := tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
+		td := &tls.Dialer{NetDialer: dialer, Config: tlsCfg}
+		c, err := td.DialContext(ctx, "tcp", addr)
 		if err != nil {
 			return "", "smtp_connect_error", fmt.Errorf("smtp tls dial: %w", err)
 		}
-		defer conn.Close()
-		client, err = smtp.NewClient(conn, cfg.Host)
-		if err != nil {
-			return "", "smtp_error", fmt.Errorf("smtp client: %w", err)
-		}
+		conn = c
 	} else {
-		conn, err := dialer.DialContext(ctx, "tcp", addr)
+		c, err := dialer.DialContext(ctx, "tcp", addr)
 		if err != nil {
 			return "", "smtp_connect_error", fmt.Errorf("smtp dial: %w", err)
 		}
-		defer conn.Close()
-		client, err = smtp.NewClient(conn, cfg.Host)
-		if err != nil {
-			return "", "smtp_error", fmt.Errorf("smtp client: %w", err)
+		conn = c
+	}
+	defer conn.Close()
+	// Bound blocking SMTP reads/writes and abort promptly on context cancellation
+	// so a stalled server cannot hang the reminder scheduler loop.
+	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	stopWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-stopWatch:
 		}
-		if cfg.TLSMode != "none" {
-			if ok, _ := client.Extension("STARTTLS"); !ok {
-				return "", "smtp_tls_error", fmt.Errorf("smtp server does not support STARTTLS")
-			}
-			if err := client.StartTLS(tlsCfg); err != nil {
-				return "", "smtp_tls_error", fmt.Errorf("smtp starttls: %w", err)
-			}
+	}()
+	defer close(stopWatch)
+	c, err := smtp.NewClient(conn, cfg.Host)
+	if err != nil {
+		return "", "smtp_error", fmt.Errorf("smtp client: %w", err)
+	}
+	client = c
+	defer client.Close()
+	if cfg.TLSMode != "tls" && cfg.TLSMode != "none" {
+		if ok, _ := client.Extension("STARTTLS"); !ok {
+			return "", "smtp_tls_error", fmt.Errorf("smtp server does not support STARTTLS")
+		}
+		if err := client.StartTLS(tlsCfg); err != nil {
+			return "", "smtp_tls_error", fmt.Errorf("smtp starttls: %w", err)
 		}
 	}
-	defer client.Close()
 	if cfg.Username != "" {
 		auth := smtp.PlainAuth("", cfg.Username, cfg.Password, cfg.Host)
 		if err := client.Auth(auth); err != nil {
@@ -177,7 +189,14 @@ func (c *BarkChannel) client() *http.Client {
 	if c.HTTPClient != nil {
 		return c.HTTPClient
 	}
-	return &http.Client{Timeout: 10 * time.Second}
+	return &http.Client{
+		Timeout: 10 * time.Second,
+		// Never follow redirects: the server URL is user-supplied and following
+		// a redirect would allow SSRF pivots beyond the configured endpoint.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 func (c *BarkChannel) Send(ctx context.Context, device *store.BarkDevice, title, body string) (string, string, error) {
